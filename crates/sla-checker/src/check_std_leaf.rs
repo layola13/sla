@@ -628,16 +628,16 @@ impl Checker {
                 })());
             }
         }
-        if matches!(recv_ty, Type::Pointer(_)) && name == "add" {
+        if matches!(recv_ty, Type::Pointer(_)) && (name == "add" || name == "sub") {
             return Some((|| {
                 if argc != 2 {
                     return Err(arity(name, 2, argc));
                 }
                 let index_ty = self.check_expr(&call.args[1])?;
                 if !crate::types_util::is_integer_type(&index_ty) {
-                    return Err(mismatch(
-                        "TypeMismatch: pointer add expects an integer index".into(),
-                    ));
+                    return Err(mismatch(format!(
+                        "TypeMismatch: pointer {name} expects an integer index"
+                    )));
                 }
                 Ok(recv_ty.clone())
             })());

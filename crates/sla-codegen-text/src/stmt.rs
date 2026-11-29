@@ -1579,8 +1579,14 @@ impl<'c> Codegen<'c> {
         // for identifier values; every other value shape falls
         // through to the generic assign path below. (The reg3
         // proxy_parse shape: `out = a` over an IpAddr local.)
-        // Non-identifier copy-struct assigns stay loud here: the
-        // generic path below has no copy-struct store form.
+        // Non-identifier values take the generic path, exactly
+        // like the Zig cascade: gen_expr materializes a fresh
+        // owned value for literals and call results, and field /
+        // index reads of copy-structs already materialize a copy
+        // on the read path (gen_copy_value_into), so the generic
+        // release-and-store/rebind cascade below owns the value
+        // correctly. (Text-road gap 1: the psa w3.sla PsaVal /
+        // PsaStage assigns died here at the base.)
         if let Some(ty) = &target_ty {
             if self.check.type_is_copy_struct(ty) {
                 if matches!(&*assign.value, Node::Identifier(_)) {
@@ -1590,10 +1596,6 @@ impl<'c> Codegen<'c> {
                     self.consumed_bindings.remove(&resolved_name);
                     return Ok(());
                 }
-                return unsupported(
-                    "assign into copy-struct target (deep-copy family)",
-                    "codegen.zig:11110 (copy-struct assign)",
-                );
             }
         }
 

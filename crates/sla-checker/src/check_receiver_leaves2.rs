@@ -352,7 +352,7 @@ impl Checker {
         // `add` leaf (`recv_ty.* == .pointer`); peeling first
         // would consume the very layer being tested.
         if let Type::Pointer(_) = recv_ty {
-            if name == "add" {
+            if name == "add" || name == "sub" {
                 return Some((|| {
                     arity(call, 2)?;
                     let index_ty = self.check_expr(&call.args[1])?;

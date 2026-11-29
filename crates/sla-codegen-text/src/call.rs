@@ -1520,6 +1520,53 @@ impl<'c> Codegen<'c> {
             }
         }
 
+        // Raw-pointer `.sub(n)`: the `.add` twin above with a
+        // negated scaled offset — SA has no ptr_sub instruction,
+        // so the scaled index is negated with `sub 0, x` (the
+        // established unary-negation form) and fed to ptr_add.
+        // (Text-road gap 3; the checker twins live in sla-checker
+        // check_std_leaf / check_receiver_leaves2.)
+        if call.associated_target.is_none() && call.func_name == "sub" && call.args.len() == 2 {
+            if let Some(recv_ty) = self.expr_type(&call.args[0]) {
+                if let Type::Pointer(pointee) = &recv_ty {
+                    let elem_size = crate::codegen::type_size(pointee);
+                    let recv_reg = self.gen_expr(&call.args[0])?;
+                    let idx_reg = self.gen_expr(&call.args[1])?;
+                    let negated = self.new_tmp();
+                    if elem_size == 1 {
+                        self.ins(&format!("{negated} = sub 0, {idx_reg}"));
+                    } else {
+                        let scaled = self.new_tmp();
+                        self.ins(&format!("{scaled} = mul {idx_reg}, {elem_size}"));
+                        self.ins(&format!("{negated} = sub 0, {scaled}"));
+                        self.emit_release(&scaled)?;
+                    }
+                    let result = self.new_tmp();
+                    self.ins(&format!("{result} = ptr_add {recv_reg}, {negated}"));
+                    self.emit_release(&negated)?;
+                    if call_arg_needs_release(&call.args[1]) {
+                        self.emit_release(&idx_reg)?;
+                    }
+                    // Same array-as_ptr receiver exemption as `.add`.
+                    let recv_is_array_as_ptr = match &call.args[0] {
+                        Node::CallExpr(inner) => {
+                            inner.func_name == "as_ptr"
+                                && inner.args.len() == 1
+                                && matches!(
+                                    self.expr_type(&inner.args[0]),
+                                    Some(Type::Array(_))
+                                )
+                        }
+                        _ => false,
+                    };
+                    if !recv_is_array_as_ptr && call_arg_needs_release(&call.args[0]) {
+                        self.emit_release(&recv_reg)?;
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+
         // `.as_ptr()` on a fixed array or a string slice: an
         // intrinsic data-pointer projection, not a macro. The
         // catch-all below would emit `EXPAND as_ptr`, a macro that
@@ -1528,8 +1575,9 @@ impl<'c> Codegen<'c> {
         // pointer (no instruction at all — a plain `=` copy would
         // MOVE the array and its own drop would then trap
         // UseAfterMove), and a string slice goes through the sa_std
-        // STR_AS_PTR macro. (Owned `String` receivers keep the
-        // catch-all: their buffer projection is a different shape.)
+        // STR_AS_PTR macro. An owned `String` receiver goes through
+        // STRING_BUF_AS_PTR (the Vec-backed buffer projection —
+        // the Zig isStringLikeType arm with isFormatStringType).
         if call.associated_target.is_none() && call.func_name == "as_ptr" && call.args.len() == 1 {
             let recv_is_string_literal =
                 matches!(&call.args[0], Node::Literal(Literal::StringVal(_)));
@@ -1548,6 +1596,21 @@ impl<'c> Codegen<'c> {
                     let recv_reg = self.gen_expr(&call.args[0])?;
                     let result = self.new_tmp();
                     self.ins(&format!("EXPAND STR_AS_PTR {result}, {recv_reg}"));
+                    if call_arg_needs_release(&call.args[0]) {
+                        self.emit_release(&recv_reg)?;
+                    }
+                    return Ok(result);
+                }
+                // Owned `String`: the buffer sits behind the
+                // Vec-shaped handle, so the projection is the
+                // STRING_BUF_AS_PTR macro (= VEC_AS_PTR), not the
+                // slice form above. (Text-road gap 2.)
+                if matches!(&recv_ty, Type::UserDefined(u) if u.name == "String") {
+                    let recv_reg = self.gen_expr(&call.args[0])?;
+                    let result = self.new_tmp();
+                    self.ins(&format!(
+                        "EXPAND STRING_BUF_AS_PTR {result}, {recv_reg}"
+                    ));
                     if call_arg_needs_release(&call.args[0]) {
                         self.emit_release(&recv_reg)?;
                     }
