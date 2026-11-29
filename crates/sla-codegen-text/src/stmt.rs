@@ -704,7 +704,8 @@ impl<'c> Codegen<'c> {
         val_reg: &str,
         value: &Node,
     ) -> Result<()> {
-        if stored_identifier_needs_release(value, val_reg) {
+        let src_resolved = root_identifier(value).map(|src| self.resolve_binding_name(src));
+        if stored_identifier_needs_release(value, val_reg, src_resolved.as_deref().unwrap_or("")) {
             self.emit_forget_moved_value(val_reg)?;
             return Ok(());
         }
@@ -1694,9 +1695,9 @@ impl<'c> Codegen<'c> {
             // trap 1009, owner_release_if_let_reassign_handle).
             self.transfer_refcell_borrow_handle(&stored_val, &resolved_name);
         }
-        if stored_identifier_needs_release(&assign.value, &stored_val) {
-            if let Some(src) = root_identifier(&assign.value) {
-                let src_resolved = self.resolve_binding_name(src);
+        if let Some(src) = root_identifier(&assign.value) {
+            let src_resolved = self.resolve_binding_name(src);
+            if stored_identifier_needs_release(&assign.value, &stored_val, &src_resolved) {
                 self.mark_consumed_binding(&src_resolved);
             }
         }
@@ -1936,11 +1937,20 @@ impl<'c> Codegen<'c> {
 }
 
 /// codegen.zig `storedIdentifierNeedsRelease`: an identifier value
-/// whose register is a fresh temporary distinct from the identifier.
-fn stored_identifier_needs_release(value: &Node, val_reg: &str) -> bool {
+/// whose register is a fresh temporary distinct from the identifier's
+/// own register. The comparison is against the RESOLVED register
+/// (`src_reg`): a repeated-let alias renames the binding to a fresh
+/// tmp, and a plain read of the alias yields that very register (a
+/// copy read, e.g. `start = add tmp, 0` for scalars) -- it is not a
+/// move out of the source. Comparing against the source NAME instead
+/// marked every alias copy read consumed; branch compensation then
+/// released the sibling branch's freshly rebound value at its block
+/// tail and the merge trapped PhiStateConflict 1015 (psa
+/// `__psa_m_split`; minim G10 in sla-plugin's text_road_gaps tests).
+fn stored_identifier_needs_release(value: &Node, val_reg: &str, src_reg: &str) -> bool {
     match value {
-        Node::Identifier(name) => {
-            val_reg != name && sla_lowering::is_temporary_register_name(val_reg)
+        Node::Identifier(_) => {
+            val_reg != src_reg && sla_lowering::is_temporary_register_name(val_reg)
         }
         _ => false,
     }

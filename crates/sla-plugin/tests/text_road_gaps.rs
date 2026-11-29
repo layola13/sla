@@ -234,3 +234,72 @@ fn main() -> i32 {
         "must not emit the bare-name EXPAND catch-all, got:\n{out}"
     );
 }
+
+/// PhiStateConflict 1015 (psa `__psa_m_split`; minim G10 from the
+/// phi1015 triage): a repeated-let alias -- `i` declared twice in one
+/// function -- read by copy in one if-branch (`start = i` after
+/// `i = i + sn`) must not be ledger-marked consumed: the read yields
+/// the alias register itself, not a fresh temporary. Pre-fix,
+/// `stored_identifier_needs_release` compared the value register
+/// against the source NAME, so every alias copy read counted as a
+/// move; branch compensation then released the else branch's freshly
+/// rebound alias register at its block tail, and the host verifier
+/// trapped 1015 at the merge (else path Consumed, merge path
+/// Active). The end-to-end trap is proven by running minim G10
+/// through `sla build-exe`; this test pins the emission invariant:
+/// within any label segment, the register of the segment's last
+/// assignment is never released after that assignment.
+#[test]
+fn alias_copy_read_in_branch_emits_no_post_rebind_release() {
+    let source = r#"
+fn probe(n: i64, sn: i64) -> i64 {
+    if n == 999 {
+        let i: i64 = 0;
+        let a: i64 = i;
+        return a;
+    };
+    let start: i64 = 0;
+    let i: i64 = 0;
+    if n == 5 {
+        i = i + sn;
+        start = i;
+    } else {
+        i = i + 1;
+    };
+    return i + start;
+}
+
+fn main() -> i32 { return 0; }
+"#;
+    let out = check_and_generate(source)
+        .expect("alias copy-read branch shape must emit on the text backend");
+    // Walk label segments; a segment ends at a jump/branch/return
+    // line or at the next label.
+    let mut last_assign: Option<(usize, String)> = None;
+    for (idx, line) in out.lines().enumerate() {
+        let t = line.trim();
+        let is_label = t.starts_with("L_") && t.ends_with(':');
+        let is_terminator = t.starts_with("jmp ")
+            || t.starts_with("br ")
+            || t.starts_with("return");
+        if is_label || is_terminator {
+            if let Some((assign_idx, reg)) = &last_assign {
+                let release = format!("!{reg}");
+                assert!(
+                    !out.lines().take(idx).skip(assign_idx + 1).any(|l| l.trim() == release),
+                    "segment releases rebound register {reg} after its rebind:\n{out}"
+                );
+            }
+            last_assign = None;
+            if is_label {
+                continue;
+            }
+        }
+        if let Some((lhs, _)) = t.split_once(" = ") {
+            let lhs = lhs.trim();
+            if !lhs.is_empty() && lhs.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                last_assign = Some((idx, lhs.to_string()));
+            }
+        }
+    }
+}
