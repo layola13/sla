@@ -23,6 +23,18 @@ pub enum BuildBackend {
     Sab,
 }
 
+/// Host executable a delegated build shells out to. `Sa` is the
+/// installed Zig `sa` — the default, unchanged. `Sars` is the Rust
+/// `sars` binary: an explicit opt-in via `--host sars` (pre- or
+/// post-file) or the `SLA_HOST` env var, letting sla + sars form an
+/// all-Rust stack. Only the SA text route honors it; the SAB route
+/// is a `sa`-host format and rejects `--host sars`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKind {
+    Sa,
+    Sars,
+}
+
 #[derive(Debug)]
 pub struct CliOptions {
     pub package_name: Option<Vec<u8>>,
@@ -32,6 +44,7 @@ pub struct CliOptions {
     pub emit_sab_file: bool,
     pub test_backend: TestBackend,
     pub build_backend: BuildBackend,
+    pub host: HostKind,
 }
 
 pub fn is_help_arg(arg: &[u8]) -> bool {
@@ -52,6 +65,24 @@ fn parse_build_backend_value(value: &[u8]) -> Result<BuildBackend, ()> {
         b"sa" => Ok(BuildBackend::Sa),
         b"sab" => Ok(BuildBackend::Sab),
         _ => Err(()),
+    }
+}
+
+fn parse_host_value(value: &[u8]) -> Result<HostKind, ()> {
+    match value {
+        b"sa" => Ok(HostKind::Sa),
+        b"sars" => Ok(HostKind::Sars),
+        _ => Err(()),
+    }
+}
+
+/// Env-provided default host (`SLA_HOST=sa|sars`); an unset or
+/// unrecognized value keeps the `sa` default — the `--host` flag is
+/// the strict surface, the env var is only a convenience default.
+fn host_from_env() -> HostKind {
+    match std::env::var("SLA_HOST") {
+        Ok(v) => parse_host_value(v.as_bytes()).unwrap_or(HostKind::Sa),
+        Err(_) => HostKind::Sa,
     }
 }
 
@@ -77,6 +108,7 @@ pub fn parse_cli_options_from(
         emit_sab_file: false,
         test_backend: TestBackend::Auto,
         build_backend: BuildBackend::Sa,
+        host: host_from_env(),
     };
     let mut idx = start_idx;
     while idx < args.len() {
@@ -119,6 +151,20 @@ pub fn parse_cli_options_from(
                     return Err(());
                 }
                 options.build_backend = parse_build_backend_value(&args[idx])?;
+                idx += 1;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix(b"--host=".as_slice()) {
+                options.host = parse_host_value(value)?;
+                idx += 1;
+                continue;
+            }
+            if arg == b"--host" {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err(());
+                }
+                options.host = parse_host_value(&args[idx])?;
                 idx += 1;
                 continue;
             }
@@ -209,17 +255,45 @@ pub fn parse_build_backend_from_args(
     Ok(backend)
 }
 
+/// Re-scan of the passthrough args for `--host`, mirroring
+/// `parse_build_backend_from_args`: a flag after the source file
+/// wins over the pre-file one carried in CliOptions.
+pub fn parse_host_from_args(
+    args: &[Vec<u8>],
+    default_host: HostKind,
+) -> Result<HostKind, ()> {
+    let mut host = default_host;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == b"--host" {
+            idx += 1;
+            if idx >= args.len() {
+                return Err(());
+            }
+            host = parse_host_value(&args[idx])?;
+            idx += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(b"--host=".as_slice()) {
+            host = parse_host_value(value)?;
+        }
+        idx += 1;
+    }
+    Ok(host)
+}
+
 /// Passthrough builder for delegated builds: drops
-/// `--build-backend <v>` / `--build-backend=<v>` so the flag this
-/// CLI consumes never reaches the host `sa`; a trailing bare flag
-/// is error.InvalidFormat (same contract as
-/// `compiled_sa_test_passthrough`).
+/// `--build-backend <v>` / `--build-backend=<v>` and
+/// `--host <v>` / `--host=<v>` so the flags this CLI consumes never
+/// reach the host; a trailing bare flag is error.InvalidFormat
+/// (same contract as `compiled_sa_test_passthrough`).
 pub fn build_passthrough(args: &[Vec<u8>]) -> Result<Vec<String>, ()> {
     let mut out: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
         let arg = &args[idx];
-        if arg == b"--build-backend" {
+        if arg == b"--build-backend" || arg == b"--host" {
             idx += 1;
             if idx >= args.len() {
                 return Err(());
@@ -227,7 +301,7 @@ pub fn build_passthrough(args: &[Vec<u8>]) -> Result<Vec<String>, ()> {
             idx += 1;
             continue;
         }
-        if arg.starts_with(b"--build-backend=") {
+        if arg.starts_with(b"--build-backend=") || arg.starts_with(b"--host=") {
             idx += 1;
             continue;
         }
@@ -424,5 +498,47 @@ mod tests {
         .unwrap();
         assert_eq!(out, vec!["-o", "app"]);
         assert!(build_passthrough(&v(&["--build-backend"])).is_err());
+    }
+
+    #[test]
+    fn host_defaults_to_sa_and_parses() {
+        // Default host is the Zig `sa`; sars is opt-in only.
+        let args = v(&["build-exe", "src.sla", "-o", "app"]);
+        let o = parse_cli_options_from(&args, "build-exe", 1).unwrap();
+        assert_eq!(o.host, HostKind::Sa);
+        // Pre-file flag, both spellings.
+        let args = v(&["build-exe", "--host", "sars", "src.sla"]);
+        let o = parse_cli_options_from(&args, "build-exe", 1).unwrap();
+        assert_eq!(o.host, HostKind::Sars);
+        let args = v(&["build-wasm", "--host=sa", "src.sla"]);
+        let o = parse_cli_options_from(&args, "build-wasm", 1).unwrap();
+        assert_eq!(o.host, HostKind::Sa);
+        // Bad value and missing value are format errors.
+        let args = v(&["build-exe", "--host", "gcc", "src.sla"]);
+        assert!(parse_cli_options_from(&args, "build-exe", 1).is_err());
+        let args = v(&["build-exe", "--host"]);
+        assert!(parse_cli_options_from(&args, "build-exe", 1).is_err());
+        // The flag is not consumed by non-build commands.
+        let args = v(&["check", "--host", "sars", "src.sla"]);
+        let o = parse_cli_options_from(&args, "check", 1).unwrap();
+        assert_eq!(o.host, HostKind::Sa);
+    }
+
+    #[test]
+    fn host_rescan_and_passthrough_strip() {
+        // Post-file flag wins over the pre-file default.
+        assert_eq!(
+            parse_host_from_args(&v(&["--host", "sars"]), HostKind::Sa).unwrap(),
+            HostKind::Sars
+        );
+        assert_eq!(
+            parse_host_from_args(&v(&["-o", "app"]), HostKind::Sars).unwrap(),
+            HostKind::Sars
+        );
+        assert!(parse_host_from_args(&v(&["--host"]), HostKind::Sa).is_err());
+        // The stripper drops both spellings of --host too.
+        let out = build_passthrough(&v(&["--host", "sars", "-o", "app", "--host=sa"])).unwrap();
+        assert_eq!(out, vec!["-o", "app"]);
+        assert!(build_passthrough(&v(&["--host"])).is_err());
     }
 }

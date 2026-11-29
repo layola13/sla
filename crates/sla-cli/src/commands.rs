@@ -17,13 +17,17 @@
 //! metadata implementations in `skills_cmd` / `stability`.
 
 use crate::cli_help::{write_command_help, HELP_TEXT};
-use crate::delegate::{delegated_argv, fixture_dir_for_test_file, run_child, run_child_with_env};
+use crate::delegate::{
+    adapt_sa_text_for_sars, delegated_argv, delegated_argv_for_host, fixture_dir_for_test_file,
+    run_child, run_child_with_env, sars_child_env,
+};
 use crate::freshness::CompileOptions;
 use crate::init_cmd::run_init_command;
 use crate::options::{
     build_passthrough, compiled_sa_test_passthrough, is_help_arg, parse_build_backend_from_args,
-    parse_cli_options_from, parse_test_backend_from_args, sa_test_filter_from_args,
-    sab_workspace_passthrough, BuildBackend, CliOptions, TestBackend,
+    parse_cli_options_from, parse_host_from_args, parse_test_backend_from_args,
+    sa_test_filter_from_args, sab_workspace_passthrough, BuildBackend, CliOptions, HostKind,
+    TestBackend,
 };
 use crate::out::{lossy, zig_error_name};
 use crate::pipeline::{compile_to_sa_string, compile_to_sab, run_frontend, test_filter_selects_no_tests, FrontendKind};
@@ -178,18 +182,27 @@ pub fn run_check(args: &[Vec<u8>], stdout: &mut impl Write, stderr: &mut impl Wr
 // (pre-file, or post-file where the re-scan wins); the flag is
 // stripped from the passthrough either way.
 
-/// Resolve the effective build backend for a delegated build:
-/// CliOptions carries the pre-file flag, a post-file flag in the
+/// Resolve the effective build route for a delegated build:
+/// CliOptions carries the pre-file flags, a post-file flag in the
 /// passthrough wins (the `parse_test_backend_from_args` contract).
-fn build_backend_or_stop(
+/// The host defaults to the Zig `sa`; `--host sars` (or
+/// `SLA_HOST=sars`) selects the Rust `sars` binary instead.
+fn build_route_or_stop(
     args: &[Vec<u8>],
     options: &CliOptions,
     cmd: &str,
     stderr: &mut impl Write,
-) -> Result<(BuildBackend, Vec<String>), u8> {
+) -> Result<(BuildBackend, HostKind, Vec<String>), u8> {
     let extra_raw = extra_args(args, options);
     let backend = match parse_build_backend_from_args(&extra_raw, options.build_backend) {
         Ok(b) => b,
+        Err(()) => {
+            let _ = write_command_help(stderr, cmd);
+            return Err(1);
+        }
+    };
+    let host = match parse_host_from_args(&extra_raw, options.host) {
+        Ok(h) => h,
         Err(()) => {
             let _ = write_command_help(stderr, cmd);
             return Err(1);
@@ -202,7 +215,7 @@ fn build_backend_or_stop(
             return Err(1);
         }
     };
-    Ok((backend, extra))
+    Ok((backend, host, extra))
 }
 
 /// The SA text route for one delegated build: compile to SA text,
@@ -215,6 +228,7 @@ fn run_delegated_build_sa(
     options: &CliOptions,
     compile_options: &CompileOptions,
     extra: &[String],
+    host: HostKind,
     stderr: &mut impl Write,
 ) -> u8 {
     let sa_out = if let Some(base) = file.strip_suffix(".sla") {
@@ -242,6 +256,40 @@ fn run_delegated_build_sa(
         );
         return 1;
     }
+    if host == HostKind::Sars {
+        // All-Rust stack: hand the SA text to `sars` instead of the
+        // Zig `sa`. sars has no build-c subcommand (dump-c is its
+        // C-printing surface) — refuse loudly rather than fake it.
+        if cmd == "build-c" {
+            let _ = writeln!(
+                stderr,
+                "Error: the sars host has no '{cmd}' subcommand; use the default 'sa' host for build-c"
+            );
+            return 1;
+        }
+        // The canonical `.sa` sibling stays the `sa`-host artifact;
+        // sars gets an adapted sibling (see
+        // `adapt_sa_text_for_sars`) plus its `SA_STD` roots env.
+        let sars_out = if let Some(base) = file.strip_suffix(".sla") {
+            format!("{base}.sars.sa")
+        } else {
+            format!("{file}.sars.sa")
+        };
+        let adapted = adapt_sa_text_for_sars(&sa_code);
+        if let Err(err) = std::fs::write(&sars_out, adapted.as_bytes()) {
+            let _ = writeln!(
+                stderr,
+                "File Error: failed to write {sars_out}: error.{}",
+                zig_error_name(&err)
+            );
+            return 1;
+        }
+        let argv = delegated_argv_for_host(HostKind::Sars, cmd, &sars_out, extra);
+        let env = sars_child_env();
+        let env_refs: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        return run_child_with_env(&argv, &format!("'sars {cmd}'"), stderr, &env_refs);
+    }
     let argv = delegated_argv(cmd, &sa_out, extra);
     run_child(&argv, &format!("'sa {cmd}'"), stderr)
 }
@@ -262,7 +310,7 @@ fn run_delegated_build(
         Ok(None) => return 1,
         Err(()) => return 1,
     };
-    let (backend, extra) = match build_backend_or_stop(args, &options, cmd, stderr) {
+    let (backend, host, extra) = match build_route_or_stop(args, &options, cmd, stderr) {
         Ok(pair) => pair,
         Err(code) => return code,
     };
@@ -272,7 +320,15 @@ fn run_delegated_build(
         CompileOptions::build_exe()
     };
     if backend == BuildBackend::Sa {
-        return run_delegated_build_sa(cmd, &file, &options, &compile_options, &extra, stderr);
+        return run_delegated_build_sa(cmd, &file, &options, &compile_options, &extra, host, stderr);
+    }
+    if host == HostKind::Sars {
+        // SAB is a `sa`-host format; sars consumes SA text only.
+        let _ = writeln!(
+            stderr,
+            "Error: --host sars requires the SA text route; --build-backend sab needs the default 'sa' host"
+        );
+        return 1;
     }
     let Some(sab_bytes) = compile_to_sab(&file, FrontendKind::Compile, &compile_options, stderr)
     else {
@@ -314,7 +370,7 @@ pub fn run_build_workspace(
         Ok(None) => return 1,
         Err(()) => return 1,
     };
-    let (backend, extra) = match build_backend_or_stop(args, &options, "build-workspace", stderr) {
+    let (backend, host, extra) = match build_route_or_stop(args, &options, "build-workspace", stderr) {
         Ok(pair) => pair,
         Err(code) => return code,
     };
@@ -325,8 +381,17 @@ pub fn run_build_workspace(
             &options,
             &CompileOptions::build_exe(),
             &extra,
+            host,
             stderr,
         );
+    }
+    if host == HostKind::Sars {
+        // SAB is a `sa`-host format; sars consumes SA text only.
+        let _ = writeln!(
+            stderr,
+            "Error: --host sars requires the SA text route; --build-backend sab needs the default 'sa' host"
+        );
+        return 1;
     }
     let Some(sab_bytes) = compile_to_sab(
         &file,
