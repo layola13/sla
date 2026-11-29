@@ -1473,6 +1473,89 @@ impl<'c> Codegen<'c> {
             }
         }
 
+        // Raw-pointer `.add(n)`: an intrinsic pointer offset, not a
+        // macro. The catch-all below would emit `EXPAND add`, a
+        // macro that exists in no std tree (host UndefinedMacro).
+        // Mirror the Zig text emission: scale the index by the
+        // pointee size, then `ptr_add`.
+        if call.associated_target.is_none() && call.func_name == "add" && call.args.len() == 2 {
+            if let Some(recv_ty) = self.expr_type(&call.args[0]) {
+                if let Type::Pointer(pointee) = &recv_ty {
+                    let elem_size = crate::codegen::type_size(pointee);
+                    let recv_reg = self.gen_expr(&call.args[0])?;
+                    let idx_reg = self.gen_expr(&call.args[1])?;
+                    let result = self.new_tmp();
+                    if elem_size == 1 {
+                        self.ins(&format!("{result} = ptr_add {recv_reg}, {idx_reg}"));
+                    } else {
+                        let scaled = self.new_tmp();
+                        self.ins(&format!("{scaled} = mul {idx_reg}, {elem_size}"));
+                        self.ins(&format!("{result} = ptr_add {recv_reg}, {scaled}"));
+                        self.emit_release(&scaled)?;
+                    }
+                    if call_arg_needs_release(&call.args[1]) {
+                        self.emit_release(&idx_reg)?;
+                    }
+                    // An array `.as_ptr()` receiver emitted no
+                    // instruction (the result aliases the array
+                    // register itself), so there is no temp to
+                    // retire — releasing it would consume the array
+                    // (host UseAfterMove at the array's own drop).
+                    let recv_is_array_as_ptr = match &call.args[0] {
+                        Node::CallExpr(inner) => {
+                            inner.func_name == "as_ptr"
+                                && inner.args.len() == 1
+                                && matches!(
+                                    self.expr_type(&inner.args[0]),
+                                    Some(Type::Array(_))
+                                )
+                        }
+                        _ => false,
+                    };
+                    if !recv_is_array_as_ptr && call_arg_needs_release(&call.args[0]) {
+                        self.emit_release(&recv_reg)?;
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+
+        // `.as_ptr()` on a fixed array or a string slice: an
+        // intrinsic data-pointer projection, not a macro. The
+        // catch-all below would emit `EXPAND as_ptr`, a macro that
+        // exists in no std tree (host UndefinedMacro). Mirror the
+        // Zig text emission: an array's register IS its base
+        // pointer (no instruction at all — a plain `=` copy would
+        // MOVE the array and its own drop would then trap
+        // UseAfterMove), and a string slice goes through the sa_std
+        // STR_AS_PTR macro. (Owned `String` receivers keep the
+        // catch-all: their buffer projection is a different shape.)
+        if call.associated_target.is_none() && call.func_name == "as_ptr" && call.args.len() == 1 {
+            let recv_is_string_literal =
+                matches!(&call.args[0], Node::Literal(Literal::StringVal(_)));
+            if let Some(recv_ty) = self.expr_type(&call.args[0]) {
+                let is_array = matches!(&recv_ty, Type::Array(_));
+                let is_string = recv_is_string_literal
+                    || matches!(
+                        &recv_ty,
+                        Type::UserDefined(u) if u.name == "str"
+                    );
+                if is_array {
+                    let recv_reg = self.gen_expr(&call.args[0])?;
+                    return Ok(recv_reg);
+                }
+                if is_string {
+                    let recv_reg = self.gen_expr(&call.args[0])?;
+                    let result = self.new_tmp();
+                    self.ins(&format!("EXPAND STR_AS_PTR {result}, {recv_reg}"));
+                    if call_arg_needs_release(&call.args[0]) {
+                        self.emit_release(&recv_reg)?;
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+
         // Catch-all (mirrored deliberately): an unknown callee name
         // is assumed to be a macro and emitted as an EXPAND, with no
         // error. See docs/divergences/lowering-text.md.

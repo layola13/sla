@@ -21,9 +21,9 @@ use crate::delegate::{delegated_argv, fixture_dir_for_test_file, run_child, run_
 use crate::freshness::CompileOptions;
 use crate::init_cmd::run_init_command;
 use crate::options::{
-    compiled_sa_test_passthrough, is_help_arg, parse_cli_options_from,
-    parse_test_backend_from_args, sa_test_filter_from_args, sab_workspace_passthrough,
-    CliOptions, TestBackend,
+    build_passthrough, compiled_sa_test_passthrough, is_help_arg, parse_build_backend_from_args,
+    parse_cli_options_from, parse_test_backend_from_args, sa_test_filter_from_args,
+    sab_workspace_passthrough, BuildBackend, CliOptions, TestBackend,
 };
 use crate::out::{lossy, zig_error_name};
 use crate::pipeline::{compile_to_sa_string, compile_to_sab, run_frontend, test_filter_selects_no_tests, FrontendKind};
@@ -72,10 +72,6 @@ fn resolve_input(
 
 fn extra_args(args: &[Vec<u8>], options: &CliOptions) -> Vec<Vec<u8>> {
     args[options.passthrough_start.min(args.len())..].to_vec()
-}
-
-fn extra_strings(args: &[Vec<u8>], options: &CliOptions) -> Vec<String> {
-    extra_args(args, options).iter().map(|a| lossy(a)).collect()
 }
 
 /// ZigSys: write a sibling .sab from already-compiled bytes
@@ -174,7 +170,81 @@ pub fn run_check(args: &[Vec<u8>], stdout: &mut impl Write, stderr: &mut impl Wr
     0
 }
 
-// -- delegated SAB builds (build-exe / build-wasm / build-js / build-c) ----------------
+// -- delegated builds (build-exe / build-wasm / build-js / build-c) ---------------------
+//
+// Default route is SA text: SLA -> SA text (sibling `.sa`, the same
+// artifact `sla build` emits) -> host `sa <cmd>` on that file. The
+// direct SAB route is opt-in only, via `--build-backend sab`
+// (pre-file, or post-file where the re-scan wins); the flag is
+// stripped from the passthrough either way.
+
+/// Resolve the effective build backend for a delegated build:
+/// CliOptions carries the pre-file flag, a post-file flag in the
+/// passthrough wins (the `parse_test_backend_from_args` contract).
+fn build_backend_or_stop(
+    args: &[Vec<u8>],
+    options: &CliOptions,
+    cmd: &str,
+    stderr: &mut impl Write,
+) -> Result<(BuildBackend, Vec<String>), u8> {
+    let extra_raw = extra_args(args, options);
+    let backend = match parse_build_backend_from_args(&extra_raw, options.build_backend) {
+        Ok(b) => b,
+        Err(()) => {
+            let _ = write_command_help(stderr, cmd);
+            return Err(1);
+        }
+    };
+    let extra = match build_passthrough(&extra_raw) {
+        Ok(e) => e,
+        Err(()) => {
+            let _ = write_command_help(stderr, cmd);
+            return Err(1);
+        }
+    };
+    Ok((backend, extra))
+}
+
+/// The SA text route for one delegated build: compile to SA text,
+/// write the sibling `.sa`, delegate `sa <cmd>` on it.
+/// `--emit-sab[-file]` still emits the sibling SAB through the
+/// separate compile, exactly as the `test` SA backend handles it.
+fn run_delegated_build_sa(
+    cmd: &str,
+    file: &str,
+    options: &CliOptions,
+    compile_options: &CompileOptions,
+    extra: &[String],
+    stderr: &mut impl Write,
+) -> u8 {
+    let sa_out = if let Some(base) = file.strip_suffix(".sla") {
+        format!("{base}.sa")
+    } else {
+        format!("{file}.sa")
+    };
+    let Some(sa_code) = compile_to_sa_string(
+        file,
+        FrontendKind::Compile,
+        compile_options,
+        &sa_out,
+        stderr,
+    ) else {
+        return 1;
+    };
+    if options.emit_sab_file && maybe_write_sibling_sab(file, stderr).is_none() {
+        return 1;
+    }
+    if let Err(err) = std::fs::write(&sa_out, sa_code.as_bytes()) {
+        let _ = writeln!(
+            stderr,
+            "File Error: failed to write {sa_out}: error.{}",
+            zig_error_name(&err)
+        );
+        return 1;
+    }
+    let argv = delegated_argv(cmd, &sa_out, extra);
+    run_child(&argv, &format!("'sa {cmd}'"), stderr)
+}
 
 fn run_delegated_build(
     cmd: &str,
@@ -192,12 +262,18 @@ fn run_delegated_build(
         Ok(None) => return 1,
         Err(()) => return 1,
     };
-    let extra = extra_strings(args, &options);
+    let (backend, extra) = match build_backend_or_stop(args, &options, cmd, stderr) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     let compile_options = if cmd == "build-wasm" {
         CompileOptions::build_wasm()
     } else {
         CompileOptions::build_exe()
     };
+    if backend == BuildBackend::Sa {
+        return run_delegated_build_sa(cmd, &file, &options, &compile_options, &extra, stderr);
+    }
     let Some(sab_bytes) = compile_to_sab(&file, FrontendKind::Compile, &compile_options, stderr)
     else {
         return 1;
@@ -238,7 +314,20 @@ pub fn run_build_workspace(
         Ok(None) => return 1,
         Err(()) => return 1,
     };
-    let extra = extra_strings(args, &options);
+    let (backend, extra) = match build_backend_or_stop(args, &options, "build-workspace", stderr) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    if backend == BuildBackend::Sa {
+        return run_delegated_build_sa(
+            "build-exe",
+            &file,
+            &options,
+            &CompileOptions::build_exe(),
+            &extra,
+            stderr,
+        );
+    }
     let Some(sab_bytes) = compile_to_sab(
         &file,
         FrontendKind::Compile,

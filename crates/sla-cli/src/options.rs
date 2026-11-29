@@ -13,6 +13,16 @@ pub enum TestBackend {
     Sa,
 }
 
+/// Backend for the delegated build family (build-exe / build-wasm /
+/// build-js / build-c / build-workspace). The default is the SA text
+/// route (SLA -> SA text -> host `sa <cmd>` on the `.sa` file); the
+/// direct SAB route is opt-in only, via `--build-backend sab`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildBackend {
+    Sa,
+    Sab,
+}
+
 #[derive(Debug)]
 pub struct CliOptions {
     pub package_name: Option<Vec<u8>>,
@@ -21,6 +31,7 @@ pub struct CliOptions {
     pub help_requested: bool,
     pub emit_sab_file: bool,
     pub test_backend: TestBackend,
+    pub build_backend: BuildBackend,
 }
 
 pub fn is_help_arg(arg: &[u8]) -> bool {
@@ -36,6 +47,22 @@ fn parse_test_backend_value(value: &[u8]) -> Result<TestBackend, ()> {
     }
 }
 
+fn parse_build_backend_value(value: &[u8]) -> Result<BuildBackend, ()> {
+    match value {
+        b"sa" => Ok(BuildBackend::Sa),
+        b"sab" => Ok(BuildBackend::Sab),
+        _ => Err(()),
+    }
+}
+
+/// Commands whose delegated build honors `--build-backend`.
+fn is_build_family(command: &str) -> bool {
+    matches!(
+        command,
+        "build-exe" | "build-wasm" | "build-js" | "build-c" | "build-workspace"
+    )
+}
+
 /// Zig `parseSlaCliOptionsFrom`.
 pub fn parse_cli_options_from(
     args: &[Vec<u8>],
@@ -49,6 +76,7 @@ pub fn parse_cli_options_from(
         help_requested: false,
         emit_sab_file: false,
         test_backend: TestBackend::Auto,
+        build_backend: BuildBackend::Sa,
     };
     let mut idx = start_idx;
     while idx < args.len() {
@@ -75,6 +103,22 @@ pub fn parse_cli_options_from(
                     return Err(());
                 }
                 options.test_backend = parse_test_backend_value(&args[idx])?;
+                idx += 1;
+                continue;
+            }
+        }
+        if is_build_family(command) {
+            if let Some(value) = arg.strip_prefix(b"--build-backend=".as_slice()) {
+                options.build_backend = parse_build_backend_value(value)?;
+                idx += 1;
+                continue;
+            }
+            if arg == b"--build-backend" {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err(());
+                }
+                options.build_backend = parse_build_backend_value(&args[idx])?;
                 idx += 1;
                 continue;
             }
@@ -135,6 +179,62 @@ pub fn parse_test_backend_from_args(
         idx += 1;
     }
     Ok(backend)
+}
+
+/// Re-scan of the passthrough args for `--build-backend`, mirroring
+/// `parse_test_backend_from_args`: a flag after the source file wins
+/// over the pre-file one carried in CliOptions.
+pub fn parse_build_backend_from_args(
+    args: &[Vec<u8>],
+    default_backend: BuildBackend,
+) -> Result<BuildBackend, ()> {
+    let mut backend = default_backend;
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == b"--build-backend" {
+            idx += 1;
+            if idx >= args.len() {
+                return Err(());
+            }
+            backend = parse_build_backend_value(&args[idx])?;
+            idx += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix(b"--build-backend=".as_slice()) {
+            backend = parse_build_backend_value(value)?;
+        }
+        idx += 1;
+    }
+    Ok(backend)
+}
+
+/// Passthrough builder for delegated builds: drops
+/// `--build-backend <v>` / `--build-backend=<v>` so the flag this
+/// CLI consumes never reaches the host `sa`; a trailing bare flag
+/// is error.InvalidFormat (same contract as
+/// `compiled_sa_test_passthrough`).
+pub fn build_passthrough(args: &[Vec<u8>]) -> Result<Vec<String>, ()> {
+    let mut out: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == b"--build-backend" {
+            idx += 1;
+            if idx >= args.len() {
+                return Err(());
+            }
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with(b"--build-backend=") {
+            idx += 1;
+            continue;
+        }
+        out.push(crate::out::lossy(arg));
+        idx += 1;
+    }
+    Ok(out)
 }
 
 /// Zig `saTestFilterFromArgs`.
@@ -274,5 +374,55 @@ mod tests {
             TestBackend::Sa
         );
         assert!(parse_test_backend_from_args(&v(&["--test-backend"]), TestBackend::Auto).is_err());
+    }
+
+    #[test]
+    fn build_backend_defaults_to_sa_and_parses() {
+        // Default route is the SA text path; SAB is opt-in only.
+        let args = v(&["build-exe", "src.sla", "-o", "app"]);
+        let o = parse_cli_options_from(&args, "build-exe", 1).unwrap();
+        assert_eq!(o.build_backend, BuildBackend::Sa);
+        // Pre-file flag, both spellings.
+        let args = v(&["build-exe", "--build-backend", "sab", "src.sla"]);
+        let o = parse_cli_options_from(&args, "build-exe", 1).unwrap();
+        assert_eq!(o.build_backend, BuildBackend::Sab);
+        let args = v(&["build-wasm", "--build-backend=sa", "src.sla"]);
+        let o = parse_cli_options_from(&args, "build-wasm", 1).unwrap();
+        assert_eq!(o.build_backend, BuildBackend::Sa);
+        // Bad value and missing value are format errors.
+        let args = v(&["build-exe", "--build-backend", "auto", "src.sla"]);
+        assert!(parse_cli_options_from(&args, "build-exe", 1).is_err());
+        let args = v(&["build-exe", "--build-backend"]);
+        assert!(parse_cli_options_from(&args, "build-exe", 1).is_err());
+        // The flag is not consumed by non-build commands.
+        let args = v(&["check", "--build-backend", "sab", "src.sla"]);
+        let o = parse_cli_options_from(&args, "check", 1).unwrap();
+        assert_eq!(o.build_backend, BuildBackend::Sa);
+    }
+
+    #[test]
+    fn build_backend_rescan_and_passthrough_strip() {
+        // Post-file flag wins over the pre-file default.
+        assert_eq!(
+            parse_build_backend_from_args(&v(&["--build-backend", "sab"]), BuildBackend::Sa)
+                .unwrap(),
+            BuildBackend::Sab
+        );
+        assert_eq!(
+            parse_build_backend_from_args(&v(&["-o", "app"]), BuildBackend::Sab).unwrap(),
+            BuildBackend::Sab
+        );
+        assert!(parse_build_backend_from_args(&v(&["--build-backend"]), BuildBackend::Sa).is_err());
+        // The stripper drops both spellings and keeps the rest.
+        let out = build_passthrough(&v(&[
+            "--build-backend",
+            "sab",
+            "-o",
+            "app",
+            "--build-backend=sa",
+        ]))
+        .unwrap();
+        assert_eq!(out, vec!["-o", "app"]);
+        assert!(build_passthrough(&v(&["--build-backend"])).is_err());
     }
 }

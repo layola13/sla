@@ -115,7 +115,13 @@ impl<'c> Codegen<'c> {
                 let fmt_buf = self.new_tmp();
                 let data = self.new_tmp();
                 let len = self.new_tmp();
-                if fmt_fn == "@sa_fmt_u64" || fmt_fn == "@sa_fmt_i64" {
+                // The two-argument contracts take their literal
+                // second argument exactly as the Zig emission does:
+                // base 10 for the integer formatters, precision 10
+                // for @sa_fmt_f64 (fmt.sai: `sa_fmt_f64(value: f64,
+                // precision: u32)`). Omitting it made the host trap
+                // CapabilityMismatch on the call site.
+                if fmt_fn == "@sa_fmt_u64" || fmt_fn == "@sa_fmt_i64" || fmt_fn == "@sa_fmt_f64" {
                     self.ins(&format!("{fmt_buf} = call {fmt_fn}({val}, 10)"));
                 } else {
                     self.ins(&format!("{fmt_buf} = call {fmt_fn}({val})"));

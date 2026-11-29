@@ -6,12 +6,14 @@
 //! evidence in the delivery REPORT): the final compile step is
 //! NOT linked in. This binary shells out to the installed `sa`
 //! executable exactly where the Zig plugin does:
-//!   build-exe      -> `sa build-exe  <managed.sab> [extra...]`
-//!   build-workspace-> `sa build-exe  <managed.sab> [extra...]`
+//!   build-exe      -> `sa build-exe  <file.sa> [extra...]`
+//!   build-workspace-> `sa build-exe  <file.sa> [extra...]`
 //!   sab workspace  -> `sa build-exe  <managed.sab> [passthrough]`
-//!   build-wasm     -> `sa build-wasm <managed.sab> [extra...]`
-//!   build-js       -> `sa build-js   <managed.sab> [extra...]`
-//!   build-c        -> `sa build-c    <managed.sab> [extra...]`
+//!   build-wasm     -> `sa build-wasm <file.sa> [extra...]`
+//!   build-js       -> `sa build-js   <file.sa> [extra...]`
+//!   build-c        -> `sa build-c    <file.sa> [extra...]`
+//! The delegated builds default to the SA text route above; with
+//! `--build-backend sab` the input is `<managed.sab>` instead.
 //!   test           -> `sa test       <compiled input> [passthrough]`
 //! The child inherits this process's stdio (Zig `sio.Child`
 //! default), its exit code becomes the command's code, and any
