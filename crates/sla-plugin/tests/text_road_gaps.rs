@@ -303,3 +303,40 @@ fn main() -> i32 { return 0; }
         }
     }
 }
+
+/// DEF-CAST-RETURN-IDENTITY (gostd errors.sla `__go_err_node`):
+/// `return e as *GosError` -- a pointer-carrier identity cast
+/// yields the operand register itself, so the function tail
+/// cleanup must transfer the binding, not release it. Pre-fix, the
+/// tail planner only recognised a bare-identifier / ^identifier
+/// result, planned a release for the cast result, and the emitted
+/// `!e` / `return e` pair trapped UseAfterMove (1009) in the host
+/// verifier at build-exe (both frontends). This test pins the
+/// emission invariant: the register returned through an identity
+/// cast chain is never released in its function.
+#[test]
+fn cast_return_of_ptr_param_emits_no_release_before_return() {
+    let source = r#"
+struct ErrNode { v: i64 }
+
+fn as_node(e: ptr) -> *ErrNode {
+    return e as *ErrNode;
+}
+
+fn as_node_chained(e: ptr) -> ptr {
+    return e as *ErrNode as ptr;
+}
+
+fn main() -> i32 { return 0; }
+"#;
+    let out = check_and_generate(source)
+        .expect("ptr identity cast return must emit on the text backend");
+    assert!(
+        !out.lines().any(|l| l.trim() == "!e"),
+        "identity-cast return must not release the returned register:\n{out}"
+    );
+    assert!(
+        out.contains("return e"),
+        "expected the identity cast to return the operand register:\n{out}"
+    );
+}

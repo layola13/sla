@@ -837,6 +837,18 @@ impl<'c> Codegen<'c> {
         Ok(())
     }
 
+    /// Pointer-carrier types: an `as` cast between two of these is
+    /// an identity reinterpretation -- the cast arm in expr.rs emits
+    /// no instruction and yields the operand register itself.
+    fn type_is_pointer_carrier(ty: &Type) -> bool {
+        matches!(
+            ty,
+            Type::Pointer(_)
+                | Type::Borrow(_)
+                | Type::Primitive(sla_ast::Primitive::RawPtr)
+        )
+    }
+
     /// codegen.zig:1393 `planFunctionResultCleanup`: the lowering
     /// tail-cleanup plan, widened to a transfer when the cleanup name
     /// is the result's root and the result type is a non-Copy,
@@ -851,6 +863,46 @@ impl<'c> Codegen<'c> {
         let base_plan = plan_function_tail_cleanup(cleanup_name, result_expr);
         if base_plan.transfers_result() {
             return Ok(base_plan);
+        }
+        // DEF-CAST-RETURN-IDENTITY (gostd errors.sla __go_err_node,
+        // `return e as *GosError`): a pointer-carrier identity cast
+        // yields the operand register itself, so when a chain of such
+        // casts bottoms out at the cleanup binding, the value being
+        // returned IS the binding -- the tail must transfer it, not
+        // release it. The base plan only recognises a bare identifier
+        // / ^identifier result, so this shape planned a release and
+        // the emitted `!e` / `return e` pair trapped UseAfterMove
+        // (1009) in the host verifier. Only a direct identifier (or
+        // ^identifier) operand counts: an extraction operand produces
+        // a fresh register and keeps the base plan (TEXT35 lane).
+        {
+            let mut cur = result_expr;
+            let mut peeled_cast = false;
+            loop {
+                match cur {
+                    Node::CastExpr(cast) => {
+                        let src_ok = self
+                            .expr_type(&cast.expr)
+                            .map(|t| Self::type_is_pointer_carrier(&t))
+                            .unwrap_or(false);
+                        if !src_ok || !Self::type_is_pointer_carrier(&cast.ty) {
+                            break;
+                        }
+                        peeled_cast = true;
+                        cur = &cast.expr;
+                    }
+                    Node::MoveExpr(mv) => {
+                        cur = &mv.expr;
+                    }
+                    Node::Identifier(name) => {
+                        if peeled_cast && name == cleanup_name {
+                            return Ok(FunctionTailCleanupAction::TransferResult);
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
         }
         if let Some(root) = root_identifier(result_expr) {
             if root == cleanup_name {
