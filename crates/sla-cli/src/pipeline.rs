@@ -43,7 +43,9 @@ use checker_info::CheckerInfo;
 use sla_ast::node::Node;
 use sla_checker::Checker;
 use std::io::Write;
-use sla_parser::imports::{import_path_from_line, resolve_import_files};
+use sla_parser::imports::{
+    import_path_from_line, is_sa_std_import, is_sla_std_import, resolve_import_files, ImportError,
+};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -66,7 +68,10 @@ fn stage_done(stderr: &mut impl Write, enabled: bool, label: &str, start: Instan
 
 // -- seed prescan (D-P3 duty, same line-scan as sla-oracle) ---------------------
 
-fn prescan_sla_imports(source_path: &Path, source: &str) -> (Vec<String>, Vec<String>) {
+fn prescan_sla_imports(
+    source_path: &Path,
+    source: &str,
+) -> (Vec<String>, Vec<String>, Vec<(String, ImportError)>) {
     // Zig `prescanSlaImportTypes` (D-P3): the root parse seeds
     // struct/enum names from every `.sla` file reachable through
     // the root's @import closure — quoted or bare paths, glob
@@ -79,6 +84,7 @@ fn prescan_sla_imports(source_path: &Path, source: &str) -> (Vec<String>, Vec<St
     use std::collections::HashSet;
     let mut types: Vec<String> = Vec::new();
     let mut enums: Vec<String> = Vec::new();
+    let mut failures: Vec<(String, ImportError)> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
     let mut queue: Vec<(PathBuf, String)> =
@@ -91,22 +97,36 @@ fn prescan_sla_imports(source_path: &Path, source: &str) -> (Vec<String>, Vec<St
             if !child.ends_with(".sla") {
                 continue;
             }
-            if let Ok(files) = resolve_import_files(&dir, &child, None) {
-                for file in files {
-                    if !visited.insert(file.path.clone()) {
-                        continue;
+            match resolve_import_files(&dir, &child, None) {
+                Ok(files) => {
+                    for file in files {
+                        if !visited.insert(file.path.clone()) {
+                            continue;
+                        }
+                        collect_prescan_type_names(&file.source, &mut types, &mut enums);
+                        let child_dir = Path::new(&file.path)
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| dir.clone());
+                        queue.push((child_dir, file.source.clone()));
                     }
-                    collect_prescan_type_names(&file.source, &mut types, &mut enums);
-                    let child_dir = Path::new(&file.path)
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| dir.clone());
-                    queue.push((child_dir, file.source.clone()));
+                }
+                Err(err) => {
+                    // Never silently skip a failed import (the
+                    // pre-fix `if let Ok` did exactly that): the
+                    // names this import would have seeded are why
+                    // the parse below can misread an imported
+                    // struct literal as a bare identifier and die
+                    // with a bogus SyntaxError. Record the failure;
+                    // run_frontend decides how loudly to report it.
+                    if !failures.iter().any(|(path, _)| path == &child) {
+                        failures.push((child, err));
+                    }
                 }
             }
         }
     }
-    (types, enums)
+    (types, enums, failures)
 }
 
 fn collect_prescan_type_names(source: &str, types: &mut Vec<String>, enums: &mut Vec<String>) {
@@ -296,7 +316,25 @@ pub fn run_frontend(
     }
 
     let start = Instant::now();
-    let (seed_types, seed_enums) = prescan_sla_imports(Path::new(file), &content);
+    let (seed_types, seed_enums, prescan_failures) =
+        prescan_sla_imports(Path::new(file), &content);
+    // A `.sla` import of a std module (`sla_std/` / `sa_std/`)
+    // that no resolution root can reach fails in every downstream
+    // stage anyway; report it here, before the parse, because the
+    // names it would have seeded are exactly what the parser
+    // needs -- without them the first imported struct literal
+    // dies as a misleading `found '{', expected semicolon`
+    // SyntaxError and the real cause never surfaces.
+    if let Some((_, err)) = prescan_failures
+        .iter()
+        .find(|(path, _)| is_sla_std_import(path) || is_sa_std_import(path))
+    {
+        let _ = writeln!(
+            stderr,
+            "Import Error: failed to resolve @import modules: {err}"
+        );
+        return None;
+    }
     let options = sla_parser::ParserOptions {
         parse_test_bodies: kind == FrontendKind::TestCodegen,
         ..Default::default()
@@ -308,6 +346,17 @@ pub fn run_frontend(
     let mut root = match parser.parse_program() {
         Ok(root) => root,
         Err(err) => {
+            // With prescan seeds missing, the parse diagnostic is
+            // unreliable evidence: a recorded import failure is
+            // the root cause of the SyntaxError it provoked, so
+            // it is reported instead.
+            if let Some((_, ferr)) = prescan_failures.first() {
+                let _ = writeln!(
+                    stderr,
+                    "Import Error: failed to resolve @import modules: {ferr}"
+                );
+                return None;
+            }
             print_parse_diagnostic(stderr, file, &content, &err);
             return None;
         }
@@ -976,3 +1025,86 @@ mod expand_wire;
 
 #[cfg(test)]
 mod tests;
+
+
+// -- prescan import-failure regression (BigInt literal) -----------------------
+
+#[cfg(test)]
+mod prescan_import_failure_tests {
+    use super::{run_frontend, FrontendKind};
+    use std::io::Write as _;
+    use std::path::PathBuf;
+
+    /// The RESULT-BIGINT-LIT minim: a struct literal of a type
+    /// that lives in an imported sla_std module. With no std root
+    /// reachable, the pre-fix pipeline silently skipped the failed
+    /// import in the seed prescan, so `BigInt` was never seeded
+    /// and the literal died as `found '{', expected semicolon`.
+    /// The fixed pipeline reports the import itself:
+    /// `Import Error: ... FileNotFound: sla_std/bigint.sla`.
+    /// With SLA_STD_DIR pinned at the repo's sla_std the same
+    /// file must still check clean.
+    const MINIM: &str = "@import \"sla_std/bigint.sla\"\n\n@derive(copy)\nstruct PsaVal { tag: i64, ipay: i64, fpay: f64 }\n\nfn __psa_big_unbox(v: PsaVal) -> BigInt {\n    let b = unsafe { Box::from_raw(v.ipay as *BigInt) };\n    let out = BigInt { sign: (*b).sign, mag: clone_mag(&(*b).mag) };\n    let rp: i64 = Box::into_raw(b) as i64;\n    return out;\n}\n";
+
+    #[test]
+    fn unreachable_std_import_reports_file_not_found_not_syntax_error() {
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "sla-prescan-bigint-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("repro.sla");
+        {
+            let mut f = std::fs::File::create(&file).unwrap();
+            f.write_all(MINIM.as_bytes()).unwrap();
+        }
+        let file_str = file.to_string_lossy().into_owned();
+
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["SLA_STD_DIR", "SA_STD_DIR", "SCI_ROOT"]
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+        for (name, _) in &saved {
+            std::env::remove_var(name);
+        }
+        let mut err_buf: Vec<u8> = Vec::new();
+        let no_root = run_frontend(&file_str, FrontendKind::Check, None, &mut err_buf);
+
+        let sla_std = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("sla_std");
+        std::env::set_var("SLA_STD_DIR", &sla_std);
+        let mut ok_buf: Vec<u8> = Vec::new();
+        let with_root = run_frontend(&file_str, FrontendKind::Check, None, &mut ok_buf);
+
+        for (name, value) in &saved {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            no_root.is_none(),
+            "unreachable std import must fail the frontend"
+        );
+        let err_text = String::from_utf8_lossy(&err_buf).into_owned();
+        assert!(
+            err_text.contains("FileNotFound: sla_std/bigint.sla"),
+            "expected a FileNotFound naming the import, got: {err_text}"
+        );
+        assert!(
+            !err_text.contains("expected semicolon"),
+            "the bogus SyntaxError must not surface, got: {err_text}"
+        );
+        assert!(
+            with_root.is_some(),
+            "the same file must check clean with SLA_STD_DIR pinned, got: {}",
+            String::from_utf8_lossy(&ok_buf)
+        );
+    }
+}
