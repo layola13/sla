@@ -40,6 +40,8 @@ pub mod decl_overload;
 pub mod decl_template;
 #[cfg(test)]
 mod decl_tests_r3;
+#[cfg(test)]
+mod tests_struct_literal_expr;
 pub mod decl_trait;
 pub mod decl_types;
 pub mod error;

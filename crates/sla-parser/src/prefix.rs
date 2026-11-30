@@ -240,7 +240,15 @@ impl<'a> Parser<'a> {
             return self.parse_enum_literal(name);
         }
 
-        if self.peek() == Tag::LBrace && self.is_known_type_name(&name) {
+        // B_expr_only: in expression position any name may head a
+        // struct literal (the checker reports unknown names as
+        // NotAStruct); only head positions (registry-only flag set)
+        // keep the registry gate. `Self` keeps its dedicated branch
+        // below, so it is excluded from the unregistered path here.
+        if self.peek() == Tag::LBrace
+            && ((!self.struct_literal_registry_only && name != "Self")
+                || self.is_known_type_name(&name))
+        {
             let ty = Parser::make_user_defined_type(&name, Vec::new());
             return self.parse_struct_literal(ty);
         }
@@ -272,11 +280,11 @@ impl<'a> Parser<'a> {
     pub fn parse_if_expr(&mut self) -> Result<Node, ParseError> {
         self.expect(Tag::KeywordIf)?;
         let (cond, let_chain) = if self.peek() == Tag::KeywordLet {
-            let chain = self.parse_if_let_chain()?;
+            let chain = self.with_struct_literal_registry_only(|p| p.parse_if_let_chain())?;
             let cond = (*chain[0].value).clone();
             (cond, Some(chain))
         } else {
-            (self.parse_expr(0)?, None)
+            (self.parse_expr_head()?, None)
         };
         let then_block = self.parse_block()?;
         let else_block = if self.eat(Tag::KeywordElse) {
@@ -300,7 +308,7 @@ impl<'a> Parser<'a> {
     /// Zig `parseSwitchExpr`: `switch val { expr => block-or-stmt, ... }`.
     pub fn parse_switch_expr(&mut self) -> Result<Node, ParseError> {
         self.expect(Tag::KeywordSwitch)?;
-        let val = self.parse_expr(0)?;
+        let val = self.parse_expr_head()?;
         self.expect(Tag::LBrace)?;
         let mut cases = Vec::new();
         loop {
@@ -332,7 +340,7 @@ impl<'a> Parser<'a> {
     /// Zig `parseMatchExpr`: `match val { Pattern (if guard)? => block, ... }`.
     pub fn parse_match_expr(&mut self) -> Result<Node, ParseError> {
         self.expect(Tag::KeywordMatch)?;
-        let val = self.parse_expr(0)?;
+        let val = self.parse_expr_head()?;
         self.expect(Tag::LBrace)?;
         let mut cases = Vec::new();
         loop {

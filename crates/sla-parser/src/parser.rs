@@ -48,6 +48,11 @@ pub struct Parser<'a> {
     known_types: Vec<String>,
     known_enums: Vec<String>,
     known_modules: Vec<String>,
+    /// B_expr_only disambiguation: while true, a bare `Name { ... }` in
+    /// expression position is a struct literal only for registry-known
+    /// names (head positions followed by a block set this; see
+    /// `parse_expr_head`). While false, any name is accepted.
+    pub(crate) struct_literal_registry_only: bool,
     current_impl_target: Option<Box<Type>>,
     /// R-3 (J-1): sublanguage kinds registered by
     /// `@sublanguage <name>;` so far in this file.
@@ -80,6 +85,7 @@ impl<'a> Parser<'a> {
             known_types: Vec::new(),
             known_enums: Vec::new(),
             known_modules: Vec::new(),
+            struct_literal_registry_only: false,
             current_impl_target: None,
             registered_sublanguages: Vec::new(),
             synth_counter: 0,

@@ -280,9 +280,9 @@ impl<'a> Parser<'a> {
         self.expect(Tag::KeywordFor)?;
         let var_name = self.expect_identifier()?;
         self.expect(Tag::KeywordIn)?;
-        let start = self.parse_expr(0)?;
+        let start = self.parse_expr_head()?;
         let end = if self.eat(Tag::Range) {
-            Some(Box::new(self.parse_expr(0)?))
+            Some(Box::new(self.parse_expr_head()?))
         } else {
             None
         };
@@ -306,10 +306,10 @@ impl<'a> Parser<'a> {
         let (cond, let_pattern) = if self.eat(Tag::KeywordLet) {
             let pattern = self.parse_let_pattern()?;
             self.expect(Tag::Equal)?;
-            let cond = self.parse_expr(0)?;
+            let cond = self.parse_expr_head()?;
             (cond, Some(pattern))
         } else {
-            (self.parse_expr(0)?, None)
+            (self.parse_expr_head()?, None)
         };
         let body = self.parse_block()?;
         // See parse_for_stmt: eat an optional trailing `;`

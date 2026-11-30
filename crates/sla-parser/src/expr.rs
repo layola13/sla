@@ -56,6 +56,30 @@ pub fn token_starts_prefix_expr(tag: Tag) -> bool {
 }
 
 impl<'a> Parser<'a> {
+    /// Parse an expression in a head position that is followed by a
+    /// block (if/while condition, switch/match scrutinee, for-range
+    /// start/end): inside it, `Name { ... }` struct-literal
+    /// disambiguation stays registry-only, or the `{` opening the
+    /// following block would be eaten as a literal body for an
+    /// unknown name. The flag is restored on every path.
+    pub fn parse_expr_head(&mut self) -> Result<Node, ParseError> {
+        self.with_struct_literal_registry_only(|p| p.parse_expr(0))
+    }
+
+    /// Run `f` with struct-literal disambiguation restricted to the
+    /// registry (used for head positions and the if-let chain as a
+    /// whole, whose values parse at `&&` precedence rather than 0).
+    pub fn with_struct_literal_registry_only<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        let old = self.struct_literal_registry_only;
+        self.struct_literal_registry_only = true;
+        let result = f(self);
+        self.struct_literal_registry_only = old;
+        result
+    }
+
     /// Zig `parseExpr`.
     pub fn parse_expr(&mut self, precedence: u8) -> Result<Node, ParseError> {
         let mut left = self.parse_prefix_expr()?;

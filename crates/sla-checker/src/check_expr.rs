@@ -576,10 +576,27 @@ impl Checker {
         let info = match self.structs.get(&name) {
             Some(info) if !info.is_opaque => info.clone(),
             _ => {
+                // The parser now accepts any name as a literal head in
+                // expression position, so an unregistered name reaches
+                // here: if it was never declared in any type form it is
+                // an unknown struct; a name declared as something else
+                // (opaque struct, enum, alias, trait) keeps the
+                // historical cannot-construct verdict.
+                let declared_as_type = self.structs.contains_key(&name)
+                    || self.enums.contains_key(&name)
+                    || self.enum_variants.contains_key(&name)
+                    || self.aliases.contains_key(&name)
+                    || self.traits.contains_key(&name);
+                if declared_as_type {
+                    return Err(Diagnostic::new(
+                        ErrorKind::NotAStruct,
+                        format!("NotAStruct: cannot construct `{name}`"),
+                    ));
+                }
                 return Err(Diagnostic::new(
                     ErrorKind::NotAStruct,
-                    format!("NotAStruct: cannot construct `{name}`"),
-                ))
+                    format!("NotAStruct: unknown struct `{name}`"),
+                ));
             }
         };
         if let Some(update) = &lit.update_expr {

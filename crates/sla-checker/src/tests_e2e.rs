@@ -347,3 +347,33 @@ fn for_in_vec_rejected_like_zig() {
     let err = result.expect_err("Vec for-in must fail at check level");
     assert_eq!(err.kind, ErrorKind::TypeMismatch, "{err:?}");
 }
+
+/// B_expr_only: an expression-position literal over a name that was
+/// never declared in any type form parses as a struct literal and is
+/// rejected by the checker as an unknown struct (not a syntax error,
+/// not the cannot-construct verdict reserved for declared types).
+#[test]
+fn unknown_struct_literal_reports_unknown_struct() {
+    let source = "fn f() -> i64 {\n    let p = Foo { x: 1 };\n    return p.x;\n}\n";
+    let result = check_source(source);
+    let err = result.expect_err("unknown struct literal must fail");
+    assert_eq!(err.kind, ErrorKind::NotAStruct, "{err:?}");
+    assert!(
+        err.message.contains("NotAStruct: unknown struct `Foo`"),
+        "{err:?}"
+    );
+}
+
+/// B_expr_only split: a name declared as a non-struct type (an enum)
+/// keeps the historical cannot-construct verdict.
+#[test]
+fn enum_name_literal_keeps_cannot_construct() {
+    let source = "enum Color { Red, Green }\nfn f() -> i64 {\n    let c = Color { x: 1 };\n    return 0;\n}\n";
+    let result = check_source(source);
+    let err = result.expect_err("enum literal construction must fail");
+    assert_eq!(err.kind, ErrorKind::NotAStruct, "{err:?}");
+    assert!(
+        err.message.contains("NotAStruct: cannot construct `Color`"),
+        "{err:?}"
+    );
+}
