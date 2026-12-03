@@ -1,0 +1,82 @@
+// T16 minim, extracted standalone from minim_uq (Kit T16, sa_plugin_sla 5ca09ca4).
+// Pattern (verbatim shape of __go_m_t16): Vec built in an outer if, passed
+// by value to a helper inside a nested if, then returned by the outer if.
+// Original: __go_m_t16 / __go_utf8_rune_count(out) / GoConvBytes { v: out }.
+// Deps inlined: rune counter over the vec, hello input built inline.
+// No gosla-emitted forms ([MACRO], @const vtable) so the Rust parser accepts it.
+// NOTE: if-blocks carry a trailing ";" (the generated .sla style; the Rust
+// parser requires it here). FAIL tags distinguish ok/len/bytes.
+@import "sa_std/io/print.sai"
+@import "sa_std/vec.sa"
+
+struct T16Res {
+    v: Vec<u8>,
+    ok: bool,
+}
+
+fn rune_count(v: Vec<u8>) -> i64 {
+    let n = 0;
+    let i = 0;
+    while i < len(v) {
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+fn t16(s: Vec<u8>) -> T16Res {
+    let q = s[0] as i64;
+    if q == 96 {
+        let out: Vec<u8> = Vec::new();
+        let i = 1;
+        while i < len(s) - 1 {
+            out.push(s[i]);
+            i = i + 1;
+        }
+        return T16Res { v: out, ok: true };
+    };
+    if q == 34 || q == 39 {
+        let out: Vec<u8> = Vec::new();
+        let i = 1;
+        let end = len(s) - 1;
+        while i < end {
+            out.push(s[i]);
+            i = i + 1;
+        }
+        if q == 39 {
+            if rune_count(out) != 5 {
+                return T16Res { v: Vec::new(), ok: false };
+            };
+        };
+        return T16Res { v: out, ok: true };
+    };
+    return T16Res { v: Vec::new(), ok: false };
+}
+
+fn main() -> i32 {
+    let input: Vec<u8> = Vec::new();
+    input.push(39);
+    input.push(104);
+    input.push(101);
+    input.push(108);
+    input.push(108);
+    input.push(111);
+    input.push(39);
+    let r = t16(input);
+    println("T16");
+    if !r.ok {
+        println("T16-FAIL-OK");
+        return 1;
+    };
+    let v = r.v;
+    if len(v) != 5 {
+        println("T16-FAIL-LEN");
+        return 1;
+    };
+    if v[0] != 104 || v[1] != 101 || v[2] != 108 || v[3] != 108 || v[4] != 111 {
+        println("T16-FAIL-BYTES");
+        return 1;
+    };
+    println("T16-PASS");
+    return 0;
+}
