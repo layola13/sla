@@ -93,5 +93,54 @@ pub fn parse_float_literal(lexeme: &str, loc: Loc) -> Result<Node, ParseError> {
     let val: f64 = clean
         .parse::<f64>()
         .map_err(|_| ParseError::new(ParseErrorKind::InvalidCharacter, loc.start, loc.end))?;
+    // trap 1007 (Zig 28a9a310): Rust's `str::parse::<f64>` returns
+    // `Ok(inf)` on overflow instead of an error, so without this check
+    // an overflowing literal silently becomes `inf` and is emitted
+    // verbatim (`tmp_0 = inf`), which the `sa` host rejects with trap
+    // 1007 UnknownRegister. Reject non-finite literals at parse time
+    // with the same `Overflow` code the Zig parser reports.
+    if !val.is_finite() {
+        return Err(ParseError::with_expected(
+            ParseErrorKind::Overflow,
+            loc.start,
+            loc.end,
+            "a finite f64 literal".to_string(),
+        ));
+    }
     Ok(Node::Literal(Literal::FloatVal(val)))
+}
+
+#[cfg(test)]
+mod numlit_tests {
+    use super::*;
+
+    fn loc() -> Loc {
+        Loc { start: 0, end: 0 }
+    }
+
+    fn float_val(node: Node) -> f64 {
+        match node {
+            Node::Literal(Literal::FloatVal(v)) => v,
+            other => panic!("expected FloatVal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overflowing_float_literal_is_overflow() {
+        // 2e308 in full decimal expansion (trap 1007 minim): "2" + 308
+        // zeros + ".0".
+        let lexeme = format!("2{}.0", "0".repeat(308));
+        let err = parse_float_literal(&lexeme, loc()).unwrap_err();
+        assert_eq!(err.kind, ParseErrorKind::Overflow);
+    }
+
+    #[test]
+    fn finite_float_literals_still_parse() {
+        assert_eq!(float_val(parse_float_literal("1.5", loc()).unwrap()), 1.5);
+        // f64::MAX in full decimal expansion (309 digits) stays finite.
+        let max = format!("17976931348623157{}.0", "0".repeat(292));
+        let v = float_val(parse_float_literal(&max, loc()).unwrap());
+        assert!(v.is_finite());
+        assert_eq!(v, f64::MAX);
+    }
 }

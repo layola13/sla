@@ -1120,7 +1120,7 @@ impl<'c> Codegen<'c> {
                 let reg = self.new_tmp();
                 match p {
                     Primitive::F32 | Primitive::F64 | Primitive::Float => {
-                        self.emit_float_const(&reg, 0.0);
+                        self.emit_float_const(&reg, 0.0)?;
                     }
                     Primitive::VoidType => {
                         return unsupported(

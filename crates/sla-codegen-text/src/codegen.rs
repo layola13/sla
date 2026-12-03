@@ -1112,12 +1112,24 @@ impl<'c> Codegen<'c> {
     /// Rust's Display for f64 is shortest-round-trip, which can differ
     /// from Zig's decimal expansion for non-integral values — no float
     /// literal appears in the slice; flagged in the divergences log.
-    pub(crate) fn emit_float_const(&mut self, target: &str, value: f64) {
-        if value.is_finite() && value.floor() == value {
+    pub(crate) fn emit_float_const(&mut self, target: &str, value: f64) -> Result<()> {
+        // trap 1007 backup guard (Zig 28a9a310 `emitFloatConst`): the
+        // parser already rejects non-finite literals, so a non-finite
+        // value reaching here can only come from folding or a
+        // hand-built AST — never emit it as `inf`/`-inf`/`NaN`, which
+        // the `sa` host rejects with trap 1007 UnknownRegister.
+        if !value.is_finite() {
+            return Err(TextError::Unsupported {
+                feature: "non-finite float constant".to_string(),
+                zig_ref: "codegen.zig:796 emitFloatConst",
+            });
+        }
+        if value.floor() == value {
             self.ins(&format!("{target} = {}.0", value as i64));
         } else {
             self.ins(&format!("{target} = {value}"));
         }
+        Ok(())
     }
 
     /// codegen.zig:804 `genLiteralValue`.
@@ -1125,7 +1137,7 @@ impl<'c> Codegen<'c> {
         let reg = self.new_tmp();
         match lit {
             Literal::IntVal(v) => self.emit_int_const(&reg, *v),
-            Literal::FloatVal(v) => self.emit_float_const(&reg, *v),
+            Literal::FloatVal(v) => self.emit_float_const(&reg, *v)?,
             Literal::BoolVal(v) => self.emit_int_const(&reg, if *v { 1 } else { 0 }),
             Literal::StringVal(v) => {
                 let label = self.new_string_const();
@@ -1162,7 +1174,7 @@ impl<'c> Codegen<'c> {
                 // fadd against a materialized float zero (an integer
                 // `add` copy would be folded onto the source register).
                 let zero = self.new_tmp();
-                self.emit_float_const(&zero, 0.0);
+                self.emit_float_const(&zero, 0.0)?;
                 self.ins(&format!("{target} = fadd {source}, {zero}"));
                 self.emit_release(&zero)?;
             }
@@ -1317,5 +1329,57 @@ pub(crate) fn is_string_like_type(ty: &Type) -> bool {
         Type::Array(_) => true,
         Type::UserDefined(ud) => ud.name == "String",
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod emit_float_const_tests {
+    use super::*;
+    use sla_ast::node::Node;
+    use sla_ast::types::Type;
+
+    /// Minimal `CheckInfo`: no facts at all. `emit_float_const` never
+    /// consults the checker, so the stub only has to satisfy the type.
+    struct NullCheck;
+
+    impl CheckInfo for NullCheck {
+        fn expr_type(&self, _node: &Node) -> Option<&Type> {
+            None
+        }
+
+        fn cleanups(&self, _stmt: &Node) -> Option<&[String]> {
+            None
+        }
+
+        fn phi_cleanups(&self, _stmt: &Node) -> Option<&[String]> {
+            None
+        }
+
+        fn type_is_copy_value(&self, _ty: &Type) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn non_finite_float_const_is_refused() {
+        let null = NullCheck;
+        let mut cg = Codegen::new(&null);
+        for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert!(
+                cg.emit_float_const("tmp_0", v).is_err(),
+                "non-finite {v} must not be emitted"
+            );
+        }
+        assert!(!cg.out.contains("inf") && !cg.out.contains("NaN"));
+    }
+
+    #[test]
+    fn finite_float_const_still_emits() {
+        let null = NullCheck;
+        let mut cg = Codegen::new(&null);
+        cg.emit_float_const("tmp_0", 1.5).unwrap();
+        cg.emit_float_const("tmp_1", 2.0).unwrap();
+        assert!(cg.out.contains("tmp_0 = 1.5"));
+        assert!(cg.out.contains("tmp_1 = 2.0"));
     }
 }
