@@ -308,6 +308,12 @@ pub struct Codegen<'c> {
     // claim (assign-statement node key + source name).
     pub(crate) current_block: Option<(*const Node, usize)>,
     pub(crate) current_stmt_index: usize,
+    /// T16 (Zig 5ca09ca4): nesting depth of `enter_block_tracking`
+    /// (function body = 1, nested if/loop bodies = 2+). Lets the
+    /// by-value-clone liveness gate see that a binding from an
+    /// enclosing scope may be used after the current (nested) block
+    /// ends, where the current-block scan cannot reach.
+    pub(crate) block_depth: usize,
     pub(crate) move_out_stmt: Option<usize>,
     pub(crate) move_out_name: Option<String>,
     /// SPRINT-100 L2 (Zig `current_expr_later_nodes`): the stack
@@ -423,6 +429,7 @@ impl<'c> Codegen<'c> {
             stack_header_bindings: HashSet::new(),
             current_block: None,
             current_stmt_index: 0,
+            block_depth: 0,
             move_out_stmt: None,
             move_out_name: None,
             expr_later_frames: Vec::new(),
@@ -560,6 +567,7 @@ impl<'c> Codegen<'c> {
         self.hoisted_allocs.clear();
         self.current_block = None;
         self.current_stmt_index = 0;
+        self.block_depth = 0;
         self.move_out_stmt = None;
         self.move_out_name = None;
         self.expr_later_frames.clear();

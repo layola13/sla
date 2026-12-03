@@ -273,7 +273,8 @@ pub(crate) fn find_tail_chain_identifier_arg<'a>(value: &'a Node, name: &str) ->
 impl<'c> Codegen<'c> {
     /// Save the current block tracking and enter `block` as the
     /// current block (index 0). Returns the saved state for
-    /// `exit_block_tracking`.
+    /// `exit_block_tracking`. Also bumps the block-nesting depth
+    /// (T16, Zig 5ca09ca4: function body = 1, nested blocks = 2+).
     pub(crate) fn enter_block_tracking(
         &mut self,
         block: &[Node],
@@ -281,16 +282,18 @@ impl<'c> Codegen<'c> {
         let saved = (self.current_block, self.current_stmt_index);
         self.current_block = Some((block.as_ptr(), block.len()));
         self.current_stmt_index = 0;
+        self.block_depth += 1;
         saved
     }
 
     /// Restore block tracking saved by `enter_block_tracking`.
-    pub(crate) fn exit_block_tracking(
-        &mut self,
-        saved: (Option<(*const Node, usize)>, usize),
-    ) {
+    pub(crate) fn exit_block_tracking(&mut self, saved: (Option<(*const Node, usize)>, usize)) {
         self.current_block = saved.0;
         self.current_stmt_index = saved.1;
+        // Saturating: the depth only feeds the clone gate (a stale
+        // value over-clones, never miscompiles), and
+        // `reset_function_state` zeroes it per function.
+        self.block_depth = self.block_depth.saturating_sub(1);
     }
 
     /// Reconstruct the current block slice from the stored raw
@@ -362,12 +365,21 @@ impl<'c> Codegen<'c> {
         false
     }
 
-    /// codegen.zig:12023 `identifierMustStayLiveForLaterUse`:
-    /// used later in the current block, or — the loop back-edge
-    /// rule — an outer/param binding read inside a loop body, which
-    /// must remain live across iterations even when the current
-    /// statement is the only textual use in this pass. Loop-local
-    /// bindings are owned by the iteration and may be consumed.
+    /// codegen.zig:12023 `identifierMustStayLiveForLaterUse`
+    /// (Zig 5ca09ca4, T16): used later in the current block, or —
+    /// the loop back-edge rule — an outer/param binding read inside
+    /// a loop body, which must remain live across iterations even
+    /// when the current statement is the only textual use in this
+    /// pass. Loop-local bindings are owned by the iteration and may
+    /// be consumed. A binding defined in the current block is
+    /// provably dead when no later use is found there: it cannot be
+    /// referenced from an enclosing scope. Any other binding used
+    /// inside a nested block (depth > 1) stays live: it may be used
+    /// after this block ends, in code the current-block scan cannot
+    /// see — e.g. a Vec built in an outer `if`, passed by value to
+    /// a helper inside a nested `if`, then returned by the outer
+    /// `if` (minim_uq T16: the callee frees the Vec and the return
+    /// hands back a dangling buffer).
     /// (Zig also consults `current_expr_later_nodes` — sibling
     /// arguments later in the enclosing call; that half lives in
     /// `identifier_used_in_later_sibling` below, SPRINT-100 L2.)
@@ -375,13 +387,16 @@ impl<'c> Codegen<'c> {
         if self.identifier_used_later_in_current_block(name) {
             return true;
         }
-        if self.loop_continue_labels.is_empty() {
-            return false;
-        }
         if self.identifier_defined_in_current_block(name) {
             return false;
         }
-        true
+        if !self.loop_continue_labels.is_empty() {
+            return true;
+        }
+        if self.block_depth > 1 {
+            return true;
+        }
+        false
     }
 
     /// SPRINT-100 L2: push a sibling frame for a compound
