@@ -105,3 +105,25 @@ fn block_exit_cleanups_include_rawptr_bindings() {
         "block-exit cleanups must retire the raw-pointer binding `got`: {names:?}"
     );
 }
+
+#[test]
+fn extern_ret_capability_prefix_strips_to_payload() {
+    // DEF-BYTES-TOSTR (Rust side): .sai return spellings carry a
+    // capability prefix (& borrow / ^ move / * raw) plus a trailing
+    // fallible bang; Zig abiRawPayloadTypeString strips them before
+    // matching the payload. &ptr is a borrow of a raw pointer.
+    assert_eq!(
+        extern_ret_type("&ptr"),
+        Type::Borrow(Box::new(Type::Primitive(Primitive::RawPtr)))
+    );
+    assert_eq!(extern_ret_type("^ptr"), Type::Primitive(Primitive::RawPtr));
+    assert_eq!(extern_ret_type("*ptr"), Type::Primitive(Primitive::RawPtr));
+    assert_eq!(
+        extern_ret_type("&u64"),
+        Type::Borrow(Box::new(Type::Primitive(Primitive::U64)))
+    );
+    assert_eq!(extern_ret_type("i32!"), Type::Primitive(Primitive::I32));
+    // Bare spellings keep their established meanings.
+    assert_eq!(extern_ret_type("*u8"), Type::Primitive(Primitive::RawPtr));
+    assert_eq!(extern_ret_type("bogus"), Type::Infer);
+}

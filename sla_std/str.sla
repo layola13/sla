@@ -1,0 +1,251 @@
+// Str -- source-level string surface for gosla-emitted code (task 170, Str batch).
+//
+// Authority: Muse ruling 26676 (both layers mine: SLA-layer Str surface first,
+// then the gosla emitter, .gsa declaration fix in the same batch) + Muse direct
+// order 26870 (start now, land an INTERIM / first product, report after).
+//
+// Scope of THIS file: byte read, concat, len, print (22/23/p5 half) PLUS
+// slicing and string equality (p6 half, added 2026-12-02) PLUS the
+// string(x) conversion constructors (I3c, added 2026-12-02): str_from_rune
+// and str_from_bytes. PLUS the range-over-string rune decoder (I4a,
+// added 2026-12-02): str_rune_step. PLUS lexicographic ordering (I6a,
+// added 2026-12-02): str_compare. Rune-literal compare and []string +
+// append need no new SLA surface (rune literals fold to ints in the
+// emitter; Vec<Str> is native).
+//
+// Design (proven by first-hand probes on box 25027, 2026-12-01, reported in
+// the DONE report; probe sources wave2/str-prep/b*.sla, c*.sla, str_canary.sla):
+//   - SLA string literals are a primitive type; there is NO `Str` type name
+//     at source level. A Go string becomes this struct: ptr + len as u64s.
+//   - A Str is constructed AT THE LITERAL SITE as a struct literal:
+//         Str { ptr: STR_PTR("hello") as u64, len: STR_LEN("hello") }
+//     (proven by b2b/c1: byte_at returns 104). There is deliberately NO
+//     str_from(s: String) helper: STR_PTR/STR_LEN on a String FUNCTION
+//     PARAMETER yield the slice-slot address, not the data pointer (b2
+//     returned 203 instead of 104; same class as the e3ae57cc str_eq fix
+//     for struct fields). Macros on literals and on locals are fine (c1).
+//   - str_byte_at goes through sa_string_code_point_at; print through
+//     sa_print_bytes. All library level, NO checker change.
+//   - str_concat goes through sa_string_concat, which returns an OWNED
+//     BUFFER HANDLE (u64), not a data pointer (runtime/src/sa_std/string.zig:
+//     openOwnedBuffer). The handle MUST be resolved with
+//     sa_fmt_buffer_data / sa_fmt_buffer_len (fmt.sai) -- the STR_CONCAT
+//     macro in sa_std/string/string/string.sa does exactly this. Storing
+//     the raw handle as the ptr segfaults on first read (c3: rc=139).
+//   - STR_PTR/STR_LEN are macros in sa_std/string/string/string.sa (import
+//     "sa_std/string.sa" to get them). u64 <-> ptr casts both pass.
+//   - This file is HAND-WRITTEN. sla_std/wrap/string.sla is GENERATED
+//     (sai-wrap-pilot/gen_wrap.py) -- never hand-edit that file.
+//   - `sa check` alone is NOT a sufficient gate for this surface:
+//     build-exe type-checks strictly where check does not (struct-literal
+//     field raw_ptr -> u64 needs an explicit `as u64` cast; check passed
+//     without it, build-exe failed). The canary runs BOTH check and
+//     build-exe + executes the binary.
+//
+// Known deviations (documented, not hidden):
+//   - str_byte_at returns the RAW BYTE at index i (sa_string_code_point_at
+//     returns bytes[i] as i32 -- verified first-hand in the Zig source;
+//     the earlier "code point" note was wrong). For ASCII text byte ==
+//     code point, which is what demos 22/23 and cross p5 use. Go s[i] on
+//     multi-byte UTF-8 also returns a byte, so this helper is exact;
+//     the rune decoder str_rune_step builds on it.
+//   - Every str_concat allocates a fresh owned buffer; the handle is never
+//     freed (sa_fmt_buffer_free exists but the Str must outlive the call).
+//     Same leak profile as the std STR_CONCAT macro. A str_free helper is
+//     a follow-up if the emitter ever wants it.
+//   - str_byte_at takes i: u64 (the extern's type). Callers with an i64
+//     index (gosla's Go-int index) pass `i as u64`.
+//
+// Landing: sa_plugin_sla/sla_std/str.sla (imported as "sla_std/str.sla",
+// resolved via SLA_STD_DIR). NOT a wrap/ file, NOT sci sa_std.
+@import "sa_std/string.sa"
+@import "sa_std/string/string/string.sai"
+@import "sa_std/io/io.sai"
+@import "sa_std/fmt/fmt.sai"
+
+struct Str {
+    ptr: u64,
+    len: u64,
+}
+
+// Length passthrough (len(s) on the Go side maps here or to s.len directly).
+fn str_len(s: Str) -> u64 {
+    return s.len;
+}
+
+// Byte read: s[i] on the Go side. Returns the raw byte at byte index i
+// (sa_string_code_point_at returns bytes[i] -- verified in the Zig
+// source). For ASCII text byte == code point.
+fn str_byte_at(s: Str, i: u64) -> i32 {
+    return sa_string_code_point_at(s.ptr as ptr, s.len, i);
+}
+
+// Concatenation: a + b on the Go side. The concat extern returns an owned
+// buffer handle; resolve it to (data pointer, length) before storing.
+fn str_concat(a: Str, b: Str) -> Str {
+    let h = sa_string_concat(a.ptr as ptr, a.len, b.ptr as ptr, b.len);
+    let p = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: p as u64, len: l };
+}
+
+// Rune conversion: string(r) on the Go side (r is a rune / i32 code
+// point). The from_code_point extern returns an owned buffer handle;
+// resolve it the same way as str_concat. Out-of-range and surrogate code
+// points become U+FFFD (the runtime's rule, matching Go's string(r)
+// replacement for invalid runes).
+fn str_from_rune(code: i32) -> Str {
+    let h = sa_string_from_code_point(code);
+    let p = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: p as u64, len: l };
+}
+
+// Byte-slice conversion: string(b) on the Go side (b is []byte / Vec<u8>).
+// COPY semantics (Muse 28027 option A, I3b): the runtime export copies the
+// bytes into a fresh owned buffer, so the Str does not alias the source
+// slice -- later mutation of b cannot change the string. The caller
+// passes the data pointer as u64 + length: Vec is opaque at source level
+// (no .ptr field -- probe vec_ptr_probe.sla, NotAStruct), so the emitter
+// supplies `&b[0] as u64` + `len(b) as u64` and guards empty slices at the
+// call site (&b[0] on an empty Vec is out of bounds; sa_string_from_bytes
+// itself accepts len 0 and returns a valid empty handle). The pointer is
+// u64, not ptr, because a `&b[0]` borrow is a capability: passing it to a
+// plain ptr parameter is a TypeMismatch, while `&b[0] as u64` strips the
+// capability (probe cap_probe.sla); the cast back to ptr happens here.
+fn str_from_bytes(p: u64, n: u64) -> Str {
+    let h = sa_string_from_bytes(p as ptr, n);
+    let d = sa_fmt_buffer_data(h);
+    let l = sa_fmt_buffer_len(h);
+    return Str { ptr: d as u64, len: l };
+}
+
+// Byte-slice conversion, Vec form: string(b) on the Go side, the form
+// the gosla emitter calls. The borrow of v[0] lives INSIDE this helper
+// so the caller's later mutations of the Vec never conflict with it:
+// borrow lifetimes are lexical, so an inline `&v[0]` temp in the
+// caller's scope would forbid a later `v[i] = ...` (BorrowConflict,
+// probed first-hand). Empty input returns an empty Str without touching
+// &v[0]. By-value Vec<u8> passing is proven safe by the corpus (every
+// []byte function parameter is one).
+fn str_from_bytes_v(v: Vec<u8>) -> Str {
+    if len(v) == 0 { return Str { ptr: 0, len: 0 }; };
+    let q = &v[0];
+    let bp = q as u64;
+    return str_from_bytes(bp, len(v) as u64);
+}
+
+// Rune decode step for `for i, r := range s` (I4a). Returns the rune
+// starting at byte index i plus its byte width, mirroring Go's
+// utf8.DecodeRune as used by range: ASCII (b0 < 0x80) -> (b0, 1);
+// invalid bytes (continuation byte as lead, truncated sequence, overlong
+// form, surrogate, out-of-range) -> (U+FFFD, 1). Pure SLA on top of
+// str_byte_at (raw byte); no new runtime export. The 0xFFFD constant is
+// 65533.
+struct RuneStep {
+    r: i32,
+    w: u64,
+}
+
+fn str_rune_step(s: Str, i: u64) -> RuneStep {
+    let b0 = str_byte_at(s, i);
+    if b0 < 128 { return RuneStep { r: b0, w: 1 }; };
+    if b0 < 192 { return RuneStep { r: 65533, w: 1 }; };
+    if b0 < 224 {
+        if i + 1 >= s.len { return RuneStep { r: 65533, w: 1 }; };
+        let b1 = str_byte_at(s, i + 1);
+        if b1 < 128 || b1 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        let r = (b0 - 192) * 64 + (b1 - 128);
+        if r < 128 { return RuneStep { r: 65533, w: 1 }; };
+        return RuneStep { r: r, w: 2 };
+    };
+    if b0 < 240 {
+        if i + 2 >= s.len { return RuneStep { r: 65533, w: 1 }; };
+        let b1 = str_byte_at(s, i + 1);
+        let b2 = str_byte_at(s, i + 2);
+        if b1 < 128 || b1 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        if b2 < 128 || b2 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        let r = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
+        if r < 2048 { return RuneStep { r: 65533, w: 1 }; };
+        if r >= 55296 && r <= 57343 { return RuneStep { r: 65533, w: 1 }; };
+        return RuneStep { r: r, w: 3 };
+    };
+    if b0 < 248 {
+        if i + 3 >= s.len { return RuneStep { r: 65533, w: 1 }; };
+        let b1 = str_byte_at(s, i + 1);
+        let b2 = str_byte_at(s, i + 2);
+        let b3 = str_byte_at(s, i + 3);
+        if b1 < 128 || b1 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        if b2 < 128 || b2 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        if b3 < 128 || b3 >= 192 { return RuneStep { r: 65533, w: 1 }; };
+        let r = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+        if r < 65536 { return RuneStep { r: 65533, w: 1 }; };
+        if r > 1114111 { return RuneStep { r: 65533, w: 1 }; };
+        return RuneStep { r: r, w: 4 };
+    };
+    return RuneStep { r: 65533, w: 1 };
+}
+
+// Print the bytes with no trailing newline. The .sai declares
+// sa_print_bytes(&msg: ptr, ...) but the `&` is a borrow annotation, not
+// a call-site `&`: the Zig ABI takes the pointer VALUE directly
+// (runtime/sa_std/core_export.zig). Passing `&p` prints the bytes OF THE
+// POINTER ITSELF (first canary run printed "PbC...p!"). Pass p bare.
+fn str_print(s: Str) {
+    let p = s.ptr as ptr;
+    sa_print_bytes(p, s.len);
+}
+
+// Print the bytes plus a newline: println(s) on the Go side.
+fn str_println(s: Str) {
+    str_print(s);
+    str_print(Str { ptr: STR_PTR("\n") as u64, len: STR_LEN("\n") });
+}
+
+// Slice: text[lo:hi] on the Go side. Pure pointer arithmetic on the
+// (ptr, len) pair; the result shares the original buffer, as Go slices
+// share the backing array. Bounds are the caller's responsibility
+// (Go would panic on out-of-range; this helper does not check).
+fn str_slice(s: Str, lo: u64, hi: u64) -> Str {
+    return Str { ptr: s.ptr + lo, len: hi - lo };
+}
+
+// Equality: a == b on the Go side. Named str_equal, NOT str_eq: the
+// plugin lowering has a builtin str_eq call form (isStrEqCall), so
+// defining fn str_eq risks the lowering intercepting it. Loop-based over
+// str_byte_at (raw bytes, exact for all byte values); the
+// i64 counter mirrors __go_str_eq in the gostd strings surface and
+// avoids any UnsignedZeroComparison surface (no unsigned-vs-0 test).
+fn str_equal(a: Str, b: Str) -> bool {
+    if a.len != b.len { return false; };
+    let i = 0;
+    while i < a.len as i64 {
+        if str_byte_at(a, i as u64) != str_byte_at(b, i as u64) { return false; };
+        i = i + 1;
+    }
+    return true;
+}
+
+// Lexicographic ordering: a < b / a <= b / a > b / a >= b on the Go side
+// (I6a). Compares byte by byte (Go string ordering is byte-wise
+// lexicographic); the shorter string is smaller when one is a prefix of
+// the other. Returns <0, 0, >0 like Go's strings.Compare. Pure SLA over
+// str_byte_at + str_len; no new runtime export. The i64 counter avoids
+// any UnsignedZeroComparison surface (same shape as str_equal).
+fn str_compare(a: Str, b: Str) -> i64 {
+    let n = a.len;
+    if b.len < n { n = b.len; };
+    let i = 0;
+    while i < n as i64 {
+        let x = str_byte_at(a, i as u64);
+        let y = str_byte_at(b, i as u64);
+        if x != y {
+            if x < y { return -1; };
+            return 1;
+        };
+        i = i + 1;
+    }
+    if a.len < b.len { return -1; };
+    if a.len > b.len { return 1; };
+    return 0;
+}

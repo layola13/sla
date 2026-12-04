@@ -40,13 +40,17 @@
 // own index check (same as __psa_vec_set_h); no separate code.
 //
 // Deliberately NOT in this file (registered follow-ups, see NOTES.md):
-//   * bytes_to_str -- SLA has no String-from-bytes constructor
-//     (String.as_bytes() exists, the inverse does not); Bytes->text
-//     conversions return Bytes (ASCII payload) and the psa glue
-//     bridges to a tag-6 str with the __psa_big_to_psastr push loop.
 //   * bytes methods as a psa method surface (decode/find/split ...)
 //     -- that is D5 method-table work at the psa layer, not sla_std.
 //   * bytearray -- does not exist in psa at all.
+//
+// DEF-BYTES-TOSTR (Muse DM 31436, Beacon G28 PLAN 53cf7d0): bytes_to_str
+// landed below, so the bytes_to_str gap line above is removed. The
+// constructor returns Str (sla_std/str.sla) -- the string surface the
+// gosla emitter and the Str batch use -- via str_from_bytes_v, which
+// copies the bytes into a fresh owned buffer (Muse 28027 option A).
+
+@import "sla_std/str.sla"
 
 struct Bytes {
     data: Vec<u8>,
@@ -88,6 +92,19 @@ fn bytes_from_str(s: &String) -> Bytes {
         i = i + 1;
     }
     return bytes_from_vec(&v);
+}
+
+// DEF-BYTES-TOSTR (Muse DM 31436, Beacon G28 PLAN 53cf7d0): the
+// inverse of bytes_from_str -- Bytes -> Str. The bytes are copied
+// into a fresh owned buffer by str_from_bytes_v (Muse 28027 option
+// A, COPY semantics), so later mutation of the Bytes cannot change
+// the string. Empty input yields an empty Str. Returns Str (the
+// sla_std/str.sla string surface); print it with str_println, or
+// with println("{}", s) / format("{}", s) -- the format-println
+// Str arms landed in the same commit (codegen.zig +
+// sab_codegen.zig).
+fn bytes_to_str(b: &Bytes) -> Str {
+    return str_from_bytes_v(bytes_clone_vec(&b.data));
 }
 
 fn bytes_len(b: &Bytes) -> i64 {

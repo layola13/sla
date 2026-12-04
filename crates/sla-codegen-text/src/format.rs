@@ -99,6 +99,12 @@ impl<'c> Codegen<'c> {
         if crate::codegen::is_string_like_type(&ty) {
             return self.emit_format_push_string_like(out_reg, arg, &ty);
         }
+        // DEF-BYTES-TOSTR: a `Str` struct is string-like for format
+        // purposes (push its bytes), even though it is not a `String`
+        // (codegen.zig emitFormatPushArg).
+        if self.is_str_struct_type(&ty) {
+            return self.emit_format_push_str(out_reg, arg);
+        }
         let val_reg = self.gen_expr(arg)?;
         self.emit_format_push_value(out_reg, &val_reg, &ty)?;
         if sla_lowering::call_arg_needs_release(arg) {
@@ -161,6 +167,30 @@ impl<'c> Codegen<'c> {
         ));
         if sla_lowering::call_arg_needs_release(arg) {
             self.emit_release(&slice_reg)?;
+        }
+        Ok(())
+    }
+
+    /// codegen.zig `emitFormatPushStr` (DEF-BYTES-TOSTR): a `Str`
+    /// struct pushes its bytes into the format buffer (load ptr/len
+    /// fields, FORMAT_PUSH_BYTES).
+    fn emit_format_push_str(&mut self, out_reg: &str, arg: &Node) -> Result<()> {
+        let tag = self.new_tmp();
+        let str_reg = self.gen_expr(arg)?;
+        let ptr_u64_reg = self.new_tmp();
+        let len_reg = self.new_tmp();
+        let ptr_reg = self.new_tmp();
+        self.ins(&format!("{ptr_u64_reg} = load {str_reg}+0 as u64"));
+        self.ins(&format!("{len_reg} = load {str_reg}+8 as u64"));
+        self.ins(&format!("{ptr_reg} = {ptr_u64_reg} as ptr"));
+        self.ins(&format!(
+            "EXPAND FORMAT_PUSH_BYTES {tag}, {out_reg}, {ptr_reg}, {len_reg}"
+        ));
+        self.emit_release(&ptr_reg)?;
+        self.emit_release(&len_reg)?;
+        self.emit_release(&ptr_u64_reg)?;
+        if sla_lowering::call_arg_needs_release(arg) {
+            self.emit_release(&str_reg)?;
         }
         Ok(())
     }

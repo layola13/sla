@@ -811,6 +811,29 @@ impl<'c> Codegen<'c> {
         None
     }
 
+    /// codegen.zig `isStrStructType` (DEF-BYTES-TOSTR): is this the
+    /// sla_std `Str` struct ({ ptr: u64, len: u64 })? A Str is NOT a
+    /// `String` (isFormatStringType/isStringLikeType both say no),
+    /// so format/println need their own arm for it. Peel
+    /// borrow/pointer layers, match the name, then require both
+    /// fields present as u64 (same shape as the Zig check).
+    pub(crate) fn is_str_struct_type(&self, ty: &Type) -> bool {
+        let curr = sla_lowering::peel_borrow_pointer_type(ty);
+        let Type::UserDefined(ud) = curr else {
+            return false;
+        };
+        if ud.name != "Str" {
+            return false;
+        }
+        if self.field_type_for_type(ty, "ptr") != Some(Type::Primitive(Primitive::U64)) {
+            return false;
+        }
+        if self.field_type_for_type(ty, "len") != Some(Type::Primitive(Primitive::U64)) {
+            return false;
+        }
+        true
+    }
+
     /// codegen.zig:5322 `resolvedTypeForExpr`: the checker fact
     /// first (skipping Infer), then the structural fallback chain.
     /// Macro bodies of untyped macros are never type-checked, so

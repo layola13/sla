@@ -1,0 +1,48 @@
+// DEF-BYTES-TOSTR regression (Muse DM 31436, Beacon G28 PLAN 53cf7d0):
+// sla_std lacked bytes_to_str, so a Bytes value could not be turned
+// back into a printable string: println("{}", b) failed with a
+// Codegen Error, String concat type-errored, and bytes_from_str was
+// one-way. bytes_to_str(b: &Bytes) -> Str now exists (COPY semantics:
+// the returned Str owns a fresh copy of the bytes), and println /
+// format accept a Str argument (their bytes are pushed).
+// On the pre-fix compiler this failed at build with a bare
+// CodegenError (println of a Str struct had no formatting arm).
+//
+// Shape: Beacon G28 probe t14, fixed:
+//   let f = format("hi");
+//   let b = bytes_from_str(&f);
+//   let s = bytes_to_str(&b);
+//   println("{}", s);   // must print "hi", not fail codegen
+@import "sa_std/io/print.sai"
+@import "sa_std/fmt.sai"
+@import "sla_std/bytes.sla"
+@import "sla_std/str.sla"
+
+@test "def-bytes-tostr round-trips bytes through str"() {
+    let f = format("hi");
+    let b = bytes_from_str(&f);
+    let s = bytes_to_str(&b);
+    if str_len(s) != 2 { panic(55001); };
+    if str_byte_at(s, 0) != 104 { panic(55002); };
+    if str_byte_at(s, 1) != 105 { panic(55003); };
+    // format("{}", s) must round-trip through the Str format arm:
+    // the formatted String must hold exactly "hi" (checked by
+    // length + bytes, not String ==, which compares handles).
+    let g = format("{}", s);
+    let gb = bytes_from_str(&g);
+    let gs = bytes_to_str(&gb);
+    if str_len(gs) != 2 { panic(55004); };
+    if str_byte_at(gs, 0) != 104 { panic(55005); };
+    if str_byte_at(gs, 1) != 105 { panic(55006); };
+    // println("{}", s) must compile and run (the Str println arm).
+    println("{}", s);
+    // println(s) single-arg form must also compile and run.
+    println(s);
+}
+
+@test "def-bytes-tostr empty bytes gives empty str"() {
+    let b = bytes_new();
+    let s = bytes_to_str(&b);
+    if str_len(s) != 0 { panic(55011); };
+    println("{}", s);
+}

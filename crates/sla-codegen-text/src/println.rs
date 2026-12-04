@@ -36,6 +36,12 @@ impl<'c> Codegen<'c> {
                             self.emit_print_string_value(&call.args[0], false)?;
                             return self.emit_println_newline();
                         }
+                        // DEF-BYTES-TOSTR: a single `Str` argument
+                        // prints its bytes (codegen.zig println Str arm).
+                        if self.is_str_struct_type(&ty) {
+                            self.emit_print_str_value(&call.args[0])?;
+                            return self.emit_println_newline();
+                        }
                     }
                 }
                 return self.emit_println_newline();
@@ -145,6 +151,9 @@ impl<'c> Codegen<'c> {
             Some(ty) if crate::codegen::is_string_like_type(ty) => {
                 self.emit_print_string_value(arg, false)
             }
+            // DEF-BYTES-TOSTR: a `Str` hole argument prints its bytes
+            // (codegen.zig println format-loop Str arm).
+            Some(ty) if self.is_str_struct_type(ty) => self.emit_print_str_value(arg),
             Some(Type::Borrow(_)) => unsupported(
                 "println of borrowed argument",
                 "codegen.zig:2350 (borrow arg path)",
@@ -189,6 +198,27 @@ impl<'c> Codegen<'c> {
         }
         if call_arg_needs_release(arg) {
             self.emit_release(&value_reg)?;
+        }
+        Ok(())
+    }
+
+    /// codegen.zig `Str` arm (DEF-BYTES-TOSTR): a `Str` struct
+    /// prints its bytes (load ptr/len fields, print the byte range).
+    /// No trailing newline here -- the caller owns it.
+    fn emit_print_str_value(&mut self, arg: &Node) -> Result<()> {
+        let str_reg = self.gen_expr(arg)?;
+        let ptr_u64_reg = self.new_tmp();
+        let len_reg = self.new_tmp();
+        let ptr_reg = self.new_tmp();
+        self.ins(&format!("{ptr_u64_reg} = load {str_reg}+0 as u64"));
+        self.ins(&format!("{len_reg} = load {str_reg}+8 as u64"));
+        self.ins(&format!("{ptr_reg} = {ptr_u64_reg} as ptr"));
+        self.ins(&format!("call @sa_print_bytes(&{ptr_reg}, {len_reg})"));
+        self.emit_release(&ptr_reg)?;
+        self.emit_release(&len_reg)?;
+        self.emit_release(&ptr_u64_reg)?;
+        if call_arg_needs_release(arg) {
+            self.emit_release(&str_reg)?;
         }
         Ok(())
     }
