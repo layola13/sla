@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 
-use sla_ast::Type;
+use sla_ast::{Node, Type};
 use sla_lowering::peel_borrow_pointer_type;
 
 use crate::codegen::{type_size, type_string, vec_element_slot_size, Codegen};
@@ -85,6 +85,100 @@ impl<'c> Codegen<'c> {
                 .any(|e| self.deep_clone_needed(e, depth + 1)),
             _ => false,
         }
+    }
+
+    /// DEF-SLA-ARRAY-DEEP-COPY (CLAIMS (lxxxiii)): whether a
+    /// by-value copy of `ty` must duplicate an array buffer. An
+    /// array value is a pointer to a heap buffer, so copying the
+    /// word aliases the buffer; a copy must duplicate the
+    /// elements (directly, or inside a tuple / struct field).
+    /// Move-only owners (Vec / String / Box / ...) are
+    /// excluded: their copy points already route through the
+    /// deep clone dispatcher or the move plan, and cloning them
+    /// here would contradict the checker's move semantics.
+    /// Enums are excluded: their payload copy has no
+    /// dispatcher arm yet (registered gap, see REPORT section 7).
+    pub(crate) fn value_copy_needs_array_clone(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Type::Array(_) => true,
+            Type::Tuple(t) => t
+                .elems
+                .iter()
+                .any(|e| self.value_copy_needs_array_clone(e, depth + 1)),
+            Type::UserDefined(u) => {
+                if self.enum_decl(&u.name).is_some()
+                    || self.enum_decl(crate::place::local_name(&u.name)).is_some()
+                {
+                    return false;
+                }
+                match crate::place::struct_decl_lookup(self.check, &u.name) {
+                    Some(decl) => {
+                        if decl.is_opaque || decl.is_union {
+                            return false;
+                        }
+                        decl.fields
+                            .iter()
+                            .any(|f| self.value_copy_needs_array_clone(&f.ty, depth + 1))
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// DEF-SLA-ARRAY-DEEP-COPY (CLAIMS (lxxxiii)): clone a
+    /// by-value copy of an array-holding value read from live
+    /// storage. Returns `(register, cloned)`: the register to
+    /// store / pass (the fresh deep clone when one was made,
+    /// else the original register) and whether a clone was
+    /// made. No clone is owed for fresh temps (literals, call
+    /// results), for explicit `move` values, or for types whose
+    /// clone closure holds a map/set (the dispatcher has no
+    /// clone for those: keep today's raw pass, never error
+    /// here). A cloned projection temp is retired here; a
+    /// cloned identifier's own register stays live for its
+    /// binding.
+    pub(crate) fn clone_array_copy_value(
+        &mut self,
+        value: &Node,
+        val_reg: String,
+        ty: &Type,
+    ) -> Result<(String, bool)> {
+        if matches!(value, Node::MoveExpr(_)) {
+            return Ok((val_reg, false));
+        }
+        let aliasing = match value {
+            Node::Identifier(_) => true,
+            Node::FieldExpr(_) | Node::IndexExpr(_) => {
+                sla_lowering::root_identifier(value).is_some()
+            }
+            _ => false,
+        };
+        if !aliasing
+            || !self.value_copy_needs_array_clone(ty, 0)
+            || self.uncloneable_type_name(ty, 0).is_some()
+        {
+            return Ok((val_reg, false));
+        }
+        let Some(cloned) = self.gen_deep_clone_value(&val_reg, ty)? else {
+            return Ok((val_reg, false));
+        };
+        let retire_source = match value {
+            Node::Identifier(name) => {
+                sla_lowering::is_temporary_register_name(&val_reg)
+                    && val_reg != *name
+                    && val_reg != self.resolve_binding_name(name)
+            }
+            _ => sla_lowering::is_temporary_register_name(&val_reg),
+        };
+        if retire_source {
+            self.emit_release(&val_reg)?;
+        }
+        Ok((cloned, true))
     }
 
     /// Zig `uncloneableTypeName` (type_checker.zig:4944): the

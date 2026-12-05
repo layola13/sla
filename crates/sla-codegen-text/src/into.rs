@@ -435,11 +435,21 @@ impl<'c> Codegen<'c> {
             let val_reg = self.gen_expr(value)?;
             let ty_str = type_string(&field_ty);
             if self.type_is_copy_value(&field_ty) {
-                self.ins(&format!(
-                    "store {target}+{offset}, {val_reg} as {ty_str}"
-                ));
-                if self.struct_field_temp_needs_release(value, &val_reg) {
-                    self.emit_release(&val_reg)?;
+                // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array
+                // field value read from live storage is
+                // deep-cloned, never word-copied — the plain
+                // store below would store the source buffer's
+                // handle.
+                let (val_reg, cloned) = self.clone_array_copy_value(value, val_reg, &field_ty)?;
+                if cloned {
+                    self.ins(&format!("store {target}+{offset}, ^{val_reg} as {ty_str}"));
+                } else {
+                    self.ins(&format!(
+                        "store {target}+{offset}, {val_reg} as {ty_str}"
+                    ));
+                    if self.struct_field_temp_needs_release(value, &val_reg) {
+                        self.emit_release(&val_reg)?;
+                    }
                 }
             } else if val_reg.starts_with('&') || val_reg.starts_with('^') {
                 self.ins(&format!(

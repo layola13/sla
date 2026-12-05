@@ -966,23 +966,35 @@ impl<'c> Codegen<'c> {
         if raw_reg.starts_with('^') || raw_reg.starts_with('&') {
             return Ok(raw_reg);
         }
-        if !matches!(value, Node::FieldExpr(_)) {
+        if !matches!(value, Node::FieldExpr(_) | Node::IndexExpr(_)) {
             return Ok(raw_reg);
         }
         let Some(ty) = self.expr_type(value) else {
             return Ok(raw_reg);
         };
-        let cloneable = match &ty {
-            Type::UserDefined(u) => {
-                matches!(
-                    u.name.as_str(),
-                    "String" | "Vec" | "GrowVec" | "Box" | "Rc" | "Arc"
-                ) || (crate::place::struct_decl_lookup(self.check, &u.name)
-                    .is_some()
-                    && self.deep_clone_needed(&ty, 0))
-            }
-            _ => false,
-        };
+        // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array (or
+        // array-containing) field/index read is a copy, not a
+        // move — the parent keeps (and drops) the buffer, so
+        // the extracted value must be a deep clone. A map/set
+        // in the clone closure keeps the historical raw pass:
+        // the dispatcher has no clone for those types.
+        // (IndexExpr is new here; the pre-existing handle arms
+        // below stay FieldExpr-only.)
+        let array_clone = self.value_copy_needs_array_clone(&ty, 0)
+            && self.uncloneable_type_name(&ty, 0).is_none();
+        let cloneable = array_clone
+            || (matches!(value, Node::FieldExpr(_))
+                && match &ty {
+                    Type::UserDefined(u) => {
+                        matches!(
+                            u.name.as_str(),
+                            "String" | "Vec" | "GrowVec" | "Box" | "Rc" | "Arc"
+                        ) || (crate::place::struct_decl_lookup(self.check, &u.name)
+                            .is_some()
+                            && self.deep_clone_needed(&ty, 0))
+                    }
+                    _ => false,
+                });
         if !cloneable {
             return Ok(raw_reg);
         }
@@ -1370,6 +1382,11 @@ impl<'c> Codegen<'c> {
         let vec_reg = self.gen_expr(&idx.target)?;
         let index_reg = self.gen_expr(&idx.index)?;
         let val_reg = self.gen_expr(&assign.value)?;
+        // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array value
+        // read from live storage is cloned into the Vec slot,
+        // never aliased — the source binding stays live and
+        // owning while the Vec owns the slot.
+        let (val_reg, _) = self.clone_array_copy_value(&assign.value, val_reg, elem)?;
         let len_reg = self.new_tmp();
         let in_bounds_reg = self.new_tmp();
         let hit_label = self.new_label("L_VEC_INDEX_ASSIGN_OK");
@@ -1540,6 +1557,12 @@ impl<'c> Codegen<'c> {
                 )?;
                 let val_reg =
                     self.gen_expr_in_context(&assign.value, Some(&field_ty))?;
+                // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array
+                // value read from live storage is cloned into
+                // the field, never aliased — the source binding
+                // stays live and owning.
+                let (val_reg, _) =
+                    self.clone_array_copy_value(&assign.value, val_reg, &field_ty)?;
                 self.ins(&format!(
                     "store {}+0, {val_reg} as {}",
                     addr.ptr,
@@ -1560,6 +1583,11 @@ impl<'c> Codegen<'c> {
                 self.remember_index_address_source(&addr);
                 let val_reg =
                     self.gen_expr_in_context(&assign.value, Some(&addr.elem_ty))?;
+                // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): see the
+                // field arm above — an array value read from
+                // live storage is cloned into the slot.
+                let (val_reg, _) =
+                    self.clone_array_copy_value(&assign.value, val_reg, &addr.elem_ty)?;
                 self.ins(&format!(
                     "store {}+0, {val_reg} as {}",
                     addr.ptr,

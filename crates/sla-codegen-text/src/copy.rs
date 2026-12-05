@@ -114,10 +114,50 @@ impl<'c> Codegen<'c> {
         }
     }
 
+    /// DEF-SLA-ARRAY-DEEP-COPY (CLAIMS (lxxxiii)): whether a
+    /// record copy of `ty` can be emitted by
+    /// `gen_copy_value_into_inner` below: every field is plain,
+    /// or an array (whose elements are themselves emittable),
+    /// or a nested tuple / struct with an emittable copy. A
+    /// field holding any other heap handle (Vec / String / Box /
+    /// map / ...) still declines, exactly as the old plain gate
+    /// did, so the caller falls back to the deep clone
+    /// dispatcher as before.
+    fn record_copy_emittable(&self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Type::Primitive(_) | Type::Pointer(_) | Type::Borrow(_) | Type::FnPtr(_) => true,
+            Type::Array(a) => self.record_copy_emittable(&a.elem, depth + 1),
+            Type::Tuple(t) => t
+                .elems
+                .iter()
+                .all(|e| self.record_copy_emittable(e, depth + 1)),
+            Type::UserDefined(u) => {
+                if self.enum_decl(&u.name).is_some()
+                    || self.enum_decl(crate::place::local_name(&u.name)).is_some()
+                {
+                    return true;
+                }
+                let Some(decl) = crate::place::struct_decl_lookup(self.check, &u.name) else {
+                    return false;
+                };
+                if decl.is_opaque || decl.is_union {
+                    return false;
+                }
+                decl.fields
+                    .iter()
+                    .all(|f| self.record_copy_emittable(&f.ty, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// Emit the field-by-field record copy into `target` (which
     /// the caller allocated-named; this emits the `alloc`).
     /// Returns false without emitting when the type is outside
-    /// the plain subset.
+    /// the emittable subset (see `record_copy_emittable`).
     pub(crate) fn gen_copy_value_into_inner(
         &mut self,
         target: &str,
@@ -130,7 +170,7 @@ impl<'c> Codegen<'c> {
         let Some(decl) = crate::place::struct_decl_lookup(self.check, &u.name) else {
             return Ok(false);
         };
-        if decl.is_opaque || decl.is_union || !self.record_copy_plain(ty, 0) {
+        if decl.is_opaque || decl.is_union || !self.record_copy_emittable(ty, 0) {
             return Ok(false);
         }
         let decl: StructDecl = decl.clone();
@@ -145,7 +185,23 @@ impl<'c> Codegen<'c> {
                 "{field_reg} = load {source_reg}+{offset} as {}",
                 type_string(&field_ty)
             ));
-            if matches!(field_ty, Type::UserDefined(_))
+            if matches!(field_ty, Type::Tuple(_))
+                || (self.value_copy_needs_array_clone(&field_ty, 0)
+                    && self.uncloneable_type_name(&field_ty, 0).is_none())
+            {
+                // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array (or
+                // array-containing tuple) field is deep-cloned,
+                // never word-copied: the record copy must own
+                // its elements. A nested struct with an array
+                // field takes the same dispatcher arm.
+                let Some(cloned) = self.gen_deep_clone_value(&field_reg, &field_ty)? else {
+                    return Ok(false);
+                };
+                self.ins(&format!(
+                    "store {target}+{offset}, ^{cloned} as {}",
+                    type_string(&field_ty)
+                ));
+            } else if matches!(field_ty, Type::UserDefined(_))
                 && self.enum_decl(field_name_of(&field_ty)).is_none()
                 && crate::place::struct_decl_lookup(self.check, field_name_of(&field_ty))
                     .is_some()
@@ -171,8 +227,9 @@ impl<'c> Codegen<'c> {
     }
 
     /// Whether a materializing copy of a tuple with these
-    /// element types stays inside the plain subset: every
-    /// element plain (`record_copy_plain`), nested tuples
+    /// element types stays inside the emittable subset: every
+    /// element emittable (`record_copy_emittable` — plain, array,
+    /// or nested emittable tuple / struct), nested tuples
     /// recursively.
     fn tuple_copy_plain(&self, elems: &[Type], depth: usize) -> bool {
         if depth > 8 {
@@ -180,7 +237,7 @@ impl<'c> Codegen<'c> {
         }
         elems.iter().all(|e| match e {
             Type::Tuple(t) => self.tuple_copy_plain(&t.elems, depth + 1),
-            _ => self.record_copy_plain(e, depth),
+            _ => self.record_copy_emittable(e, depth),
         })
     }
 
@@ -238,6 +295,19 @@ impl<'c> Codegen<'c> {
                 }
                 self.ins(&format!(
                     "store {target}+{offset}, ^{copied} as {}",
+                    type_string(&elem_ty)
+                ));
+                self.emit_release(&elem_reg)?;
+            } else if self.value_copy_needs_array_clone(&elem_ty, 0)
+                && self.uncloneable_type_name(&elem_ty, 0).is_none()
+            {
+                // DEF-SLA-ARRAY-DEEP-COPY (lxxxiii): an array
+                // element is deep-cloned, never word-copied.
+                let Some(cloned) = self.gen_deep_clone_value(&elem_reg, &elem_ty)? else {
+                    return Ok(false);
+                };
+                self.ins(&format!(
+                    "store {target}+{offset}, ^{cloned} as {}",
                     type_string(&elem_ty)
                 ));
                 self.emit_release(&elem_reg)?;

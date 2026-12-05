@@ -380,6 +380,38 @@ impl<'c> Codegen<'c> {
                         consume_reg: None,
                     });
                 }
+                // DEF-SLA-ARRAY-DEEP-COPY (CLAIMS (lxxxiii)):
+                // a by-value array argument read from live
+                // storage is a copy, not a move — the callee
+                // must receive a fresh buffer, never the
+                // caller's. Fresh temps (literals, call results)
+                // already own their buffer and move as-is;
+                // explicit `move` args and `^` move parameters
+                // transfer ownership and are not cloned. The
+                // clone is forgotten after the call
+                // (CopyStructValue contract): the callee owns
+                // the by-value parameter and may return it.
+                if !plan.transfers_ownership && !param.map(|p| p.is_move).unwrap_or(false) {
+                    let arg_ty = self.expr_type(arg).or_else(|| {
+                        if let Node::Identifier(name) = arg {
+                            self.local_binding_type_for_name(name)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(arg_ty) = arg_ty {
+                        let (cloned_reg, cloned) =
+                            self.clone_array_copy_value(arg, raw_reg.clone(), &arg_ty)?;
+                        if cloned {
+                            return Ok(LoweredCallArg {
+                                reg: cloned_reg.clone(),
+                                release_after_call: false,
+                                release_reg: None,
+                                consume_reg: Some(cloned_reg),
+                            });
+                        }
+                    }
+                }
                 let release_after = plan.release_after_call
                     || self.call_arg_result_temp_needs_release_for_param(arg, &raw_reg, param);
                 let consume =
