@@ -1493,11 +1493,36 @@ impl<'c> Codegen<'c> {
         match &*assign.target {
             Node::DerefExpr(d) => {
                 let ptr_reg = self.gen_expr(&d.expr)?;
-                let val_reg = self.gen_expr(&assign.value)?;
-                let val_ty = self.require_expr_type(&assign.value, "assign value type")?;
+                // DEF-SLA-FIELD-BORROW-WRITE-ZERO (CLAIMS (lxxxii)):
+                // the store width is the POINTEE type, never the RHS
+                // value type. The old code stored `as {val_ty}`, so
+                // `*x = 42` through a `&i32` stored `as i64`
+                // (integer literals default to i64) and wrote 8 bytes,
+                // zeroing the struct field after the borrowed one.
+                // Zig genAssignStmt deref arm, the SAB backend
+                // (gen_assign_deref), and the sibling field/index arms
+                // all store with the target/pointee type; the text
+                // backend's deref arm had diverged.
+                let target_ty = self.require_expr_type(&d.expr, "deref assign target type")?;
+                let pointee_ty = sla_lowering::user_defined_generic_inner(&target_ty, "MutexGuard")
+                    .or_else(|| {
+                        sla_lowering::user_defined_generic_inner(&target_ty, "RwLockWriteGuard")
+                    })
+                    .cloned()
+                    .or_else(|| match &target_ty {
+                        Type::Borrow(inner) | Type::Pointer(inner) => Some((**inner).clone()),
+                        _ => None,
+                    });
+                let Some(pointee_ty) = pointee_ty else {
+                    return unsupported(
+                        "deref assign target of non-borrow/pointer type",
+                        "codegen.zig genAssignStmt deref arm",
+                    );
+                };
+                let val_reg = self.gen_expr_in_context(&assign.value, Some(&pointee_ty))?;
                 self.ins(&format!(
                     "store {ptr_reg}+0, {val_reg} as {}",
-                    type_string(&val_ty)
+                    type_string(&pointee_ty)
                 ));
                 self.finish_stored_value_after_slot_store(&val_reg, &assign.value)?;
                 self.mark_assignment_moved_source(&assign.target, &assign.value);
