@@ -1537,6 +1537,38 @@ impl<'c> Codegen<'c> {
                     );
                 };
                 let val_reg = self.gen_expr_in_context(&assign.value, Some(&pointee_ty))?;
+                // DEF-SLA-STRUCT-DEREF-ASSIGN (CLAIMS (lxxxvii)):
+                // a whole-struct / whole-array value is held by
+                // address, so `store ... as ptr` stored the source
+                // POINTER into the target (slot.a read back the
+                // address low word, slot.b stayed 0). Copy the
+                // value's bytes instead, with the real aggregate
+                // size (struct_size / array_size — abi_type_size
+                // is 8 for every aggregate). Scalars, String /
+                // Vec handles and enums keep the store below: a
+                // handle word IS the value there. Zig emits the
+                // same store-pointer shape (x1/x2/x3 zig .sa) —
+                // its fix is CB's segment, registered, not
+                // touched here.
+                let agg_size: Option<usize> = match &pointee_ty {
+                    Type::UserDefined(u) => {
+                        crate::place::struct_decl_lookup(self.check, &u.name)
+                            .map(|decl| crate::layout::struct_size(&decl))
+                    }
+                    Type::Array(arr) => Some(crate::layout::array_size(arr)),
+                    _ => None,
+                };
+                if let Some(size) = agg_size {
+                    self.ins(&format!(
+                        "call @sa_mem_copy(&{ptr_reg}, &{val_reg}, {size})"
+                    ));
+                    self.finish_stored_value_after_slot_store(&val_reg, &assign.value)?;
+                    self.mark_assignment_moved_source(&assign.target, &assign.value);
+                    if self.expr_result_reg_needs_release(&d.expr) {
+                        self.emit_release(&ptr_reg)?;
+                    }
+                    return Ok(());
+                }
                 self.ins(&format!(
                     "store {ptr_reg}+0, {val_reg} as {}",
                     type_string(&pointee_ty)
