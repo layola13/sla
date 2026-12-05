@@ -28,4 +28,10 @@ fn main() -> i32 {
     let a: ptr = "hello";
     if !str_eq(a, "hello") { panic(1003); };
     println("{}", a);
+    // stdout 内容断言（S09，muse 34289）：format! 的结果必须等于
+    // main 打印的每一行；@test 断言语义等价于 expected.stdout。
+    if !str_eq(format("{}", s), "hello") { panic(1004); };
+    if !str_eq(format("{} world", s), "hello world") { panic(1005); };
+    if !str_eq(format("hi {}, n={}!", name, n), "hi sa, n=3!") { panic(1006); };
+    if !str_eq(format("{}", a), "hello") { panic(1007); };
 }

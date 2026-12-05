@@ -148,6 +148,25 @@ impl<'c> Codegen<'c> {
             self.emit_release(&ptr_reg)?;
             return Ok(());
         }
+        if matches!(ty, Type::Primitive(Primitive::RawPtr))
+            && matches!(arg, Node::Identifier(_))
+        {
+            // S09 (CLAIMS (lxxxix)): a plain-identifier raw_ptr
+            // operand holds a Slice record (a let-bound string, a
+            // param), not a C-string data pointer — push the slice
+            // (FORMAT_PUSH_SLICE), mirroring Zig emitPrintln's
+            // identifier rule. Zig emitFormatPushStringLike has
+            // the C-string-only arm on both chains — its fix is
+            // CB's segment, registered, not touched here.
+            let slice_reg = self.gen_expr(arg)?;
+            self.ins(&format!(
+                "EXPAND FORMAT_PUSH_SLICE {tag}, {out_reg}, {slice_reg}"
+            ));
+            if sla_lowering::call_arg_needs_release(arg) {
+                self.emit_release(&slice_reg)?;
+            }
+            return Ok(());
+        }
         if matches!(ty, Type::Primitive(Primitive::RawPtr)) {
             let ptr_reg = self.gen_expr(arg)?;
             let len_reg = self.new_tmp();
@@ -209,7 +228,7 @@ impl<'c> Codegen<'c> {
     /// substituted; label/temp names are suffixed by the out
     /// register (always a fresh tmp), so each call site's copy
     /// is unique.
-    fn emit_cstr_len_inline(&mut self, out_reg: &str, ptr_reg: &str) {
+    pub(crate) fn emit_cstr_len_inline(&mut self, out_reg: &str, ptr_reg: &str) {
         let slot = format!("__cstr_len_slot_{out_reg}");
         let i = format!("__cstr_len_i_{out_reg}");
         let p = format!("__cstr_len_p_{out_reg}");

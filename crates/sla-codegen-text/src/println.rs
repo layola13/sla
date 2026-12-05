@@ -33,7 +33,7 @@ impl<'c> Codegen<'c> {
                             return self.emit_println_newline();
                         }
                         if crate::codegen::is_string_like_type(&ty) {
-                            self.emit_print_string_value(&call.args[0], false)?;
+                            self.emit_print_string_like_arg(&call.args[0], &ty)?;
                             return self.emit_println_newline();
                         }
                         // DEF-BYTES-TOSTR: a single `Str` argument
@@ -86,6 +86,33 @@ impl<'c> Codegen<'c> {
         Ok(())
     }
 
+    /// Print a string-like `{}` hole argument (S09 fix, CLAIMS
+    /// (lxxxix)): a raw_ptr operand that holds a Slice record — a
+    /// plain identifier (a let-bound string, a param) — prints its
+    /// bytes via STRING_PTR / STRING_LEN, mirroring Zig
+    /// emitPrintln's identifier rule. Any other raw_ptr operand
+    /// is a C-string data pointer: NUL-scan it inline
+    /// (emit_cstr_len_inline, CLOSING-COMBINED2) and print the
+    /// bytes. Field reads on struct-literal-bound locals also
+    /// hold Slice records in Zig (rawPtrOperandHoldsSliceRecord)
+    /// but the text backend tracks no such set — registered gap,
+    /// they take the C-string path here.
+    fn emit_print_string_like_arg(&mut self, arg: &Node, ty: &Type) -> Result<()> {
+        if matches!(ty, Type::Primitive(Primitive::RawPtr)) && !matches!(arg, Node::Identifier(_))
+        {
+            let ptr_reg = self.gen_expr(arg)?;
+            let len_reg = self.new_tmp();
+            self.emit_cstr_len_inline(&len_reg, &ptr_reg);
+            self.ins(&format!("call @sa_print_bytes(&{ptr_reg}, {len_reg})"));
+            self.emit_release(&len_reg)?;
+            if sla_lowering::call_arg_needs_release(arg) {
+                self.emit_release(&ptr_reg)?;
+            }
+            return Ok(());
+        }
+        self.emit_print_string_value(arg, false)
+    }
+
     /// One `{}` hole argument.
     fn emit_print_arg(&mut self, arg: &Node) -> Result<()> {
         if let Node::Literal(Literal::StringVal(text)) = arg {
@@ -98,6 +125,20 @@ impl<'c> Codegen<'c> {
         }
         let arg_ty = self.expr_type(arg);
         match &arg_ty {
+            // S09 (CLAIMS (lxxxix)): the string arms come first.
+            // The old order let the Primitive arm below catch
+            // RawPtr and format a Slice handle as u64 (the printed
+            // address); Zig checks format-string / string-like /
+            // Str before primitives (codegen.zig emitPrintln).
+            Some(ty) if crate::codegen::is_format_string_type(ty) => {
+                self.emit_print_string_value(arg, true)
+            }
+            Some(ty) if crate::codegen::is_string_like_type(ty) => {
+                self.emit_print_string_like_arg(arg, ty)
+            }
+            // DEF-BYTES-TOSTR: a `Str` hole argument prints its bytes
+            // (codegen.zig println format-loop Str arm).
+            Some(ty) if self.is_str_struct_type(ty) => self.emit_print_str_value(arg),
             Some(Type::Primitive(prim)) => {
                 let fmt_fn = match prim {
                     Primitive::F32 | Primitive::F64 | Primitive::Float => "@sa_fmt_f64",
@@ -145,15 +186,6 @@ impl<'c> Codegen<'c> {
                 }
                 Ok(())
             }
-            Some(ty) if crate::codegen::is_format_string_type(ty) => {
-                self.emit_print_string_value(arg, true)
-            }
-            Some(ty) if crate::codegen::is_string_like_type(ty) => {
-                self.emit_print_string_value(arg, false)
-            }
-            // DEF-BYTES-TOSTR: a `Str` hole argument prints its bytes
-            // (codegen.zig println format-loop Str arm).
-            Some(ty) if self.is_str_struct_type(ty) => self.emit_print_str_value(arg),
             Some(Type::Borrow(_)) => unsupported(
                 "println of borrowed argument",
                 "codegen.zig:2350 (borrow arg path)",

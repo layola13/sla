@@ -1964,8 +1964,23 @@ impl<'c> Codegen<'c> {
         let right = self.gen_str_eq_slice(&call.args[1])?;
         let result = self.new_tmp();
         self.ins(&format!("EXPAND STR_EQ {result}, {left}, {right}"));
-        self.emit_release(&left)?;
-        self.emit_release(&right)?;
+        // Demo-10 @test unblock (str_eq double-use UseAfterMove):
+        // Zig releases a str_eq operand only when it is a fresh
+        // materialized view (a String arg) or callArgNeedsRelease
+        // says so (codegen.zig STR_EQ arm). The old code released
+        // both sides unconditionally, retiring a plain identifier
+        // binding after the first use, so a second str_eq on the
+        // same binding trapped UseAfterMove (q1 probe, demo 10
+        // @test). Plain identifiers and literals stay live.
+        for (i, reg) in [(0, &left), (1, &right)] {
+            let arg = &call.args[i];
+            let is_string = self
+                .expr_type(arg)
+                .is_some_and(|t| crate::codegen::is_format_string_type(&t));
+            if is_string || call_arg_needs_release(arg) {
+                self.emit_release(reg)?;
+            }
+        }
         Ok(result)
     }
 

@@ -297,8 +297,24 @@ impl<'a> Scanner<'a> {
                 self.flags.print = true;
                 let Some(Node::Literal(Literal::StringVal(fmt_text))) = call.args.first()
                 else {
-                    // Non-literal first argument: only a newline
-                    // is emitted; the arguments are not evaluated.
+                    // Non-literal first argument: a single
+                    // string-like / format-string argument prints
+                    // its value instead of a bare newline (the #4b
+                    // shape); every other arity keeps the
+                    // historical behavior. The string print needs
+                    // the string macros (STRING_PTR / STRING_LEN
+                    // from string.sa, STRING_BUF_AS_STR from
+                    // string_format.sa for a String value).
+                    if call.args.len() == 1 {
+                        if let Some(ty) = self.check.expr_type(&call.args[0]) {
+                            if crate::codegen::is_format_string_type(&ty) {
+                                self.flags.string_format = true;
+                            } else if crate::codegen::is_string_like_type(&ty) {
+                                self.flags.string = true;
+                            }
+                        }
+                        self.walk(&call.args[0]);
+                    }
                     return;
                 };
                 let fmt_text = fmt_text.clone();
@@ -312,7 +328,8 @@ impl<'a> Scanner<'a> {
                     if matches!(arg, Node::Literal(Literal::StringVal(_))) {
                         continue;
                     }
-                    match self.check.expr_type(arg) {
+                    let arg_ty = self.check.expr_type(arg);
+                    match arg_ty.as_ref() {
                         Some(Type::Primitive(_)) => {
                             self.flags.fmt = true;
                         }
@@ -322,6 +339,16 @@ impl<'a> Scanner<'a> {
                             self.flags.fmt = true;
                         }
                         Some(_) => {}
+                    }
+                    // S09 (lxxxix): a string-like hole argument
+                    // prints through STRING_PTR / STRING_LEN
+                    // (string.sa), not the fmt fns — the emitter
+                    // routes RawPtr / Array / String hole args to
+                    // the string path.
+                    if let Some(ty) = arg_ty {
+                        if crate::codegen::is_string_like_type(&ty) {
+                            self.flags.string = true;
+                        }
                     }
                     self.walk(arg);
                 }

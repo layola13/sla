@@ -109,6 +109,25 @@ impl<'a> Scanner<'a> {
                 self.walk(&l.value);
             }
             Node::AssignStmt(a) => {
+                if let Node::DerefExpr(d) = &*a.target {
+                    // DEF-SLA-STRUCT-DEREF-ASSIGN (lxxxvii): a
+                    // whole-struct / whole-array deref assign
+                    // emits `call @sa_mem_copy` (stmt.rs deref
+                    // arm), declared in sa_std/core/mem.sa.
+                    if let Some(target_ty) = self.check.expr_type(&d.expr) {
+                        let pointee = peel_borrow_pointer_type(&target_ty);
+                        let needs_mem = match pointee {
+                            Type::UserDefined(u) => {
+                                crate::place::struct_decl_lookup(self.check, &u.name).is_some()
+                            }
+                            Type::Array(_) => true,
+                            _ => false,
+                        };
+                        if needs_mem {
+                            self.flags.mem = true;
+                        }
+                    }
+                }
                 if matches!(&*a.value, Node::Literal(Literal::StringVal(_))) {
                     // `s = "lit"` materializes an owned handle
                     // when the target holds a String (probe q06).
