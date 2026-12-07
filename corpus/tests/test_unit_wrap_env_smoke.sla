@@ -45,6 +45,10 @@
     let r = sla_env_args_json();
 }
 
+@test "wrap sa_env_argc"() {
+    let r = sla_env_argc();
+}
+
 @test "wrap sa_env_vars_json"() {
     let r = sla_env_vars_json();
 }
