@@ -1536,7 +1536,29 @@ impl<'c> Codegen<'c> {
                         "codegen.zig genAssignStmt deref arm",
                     );
                 };
-                let val_reg = self.gen_expr_in_context(&assign.value, Some(&pointee_ty))?;
+                // CLXVI (muse 46688): a string literal is a Slice
+                // (16 bytes), not a String handle (24 bytes).
+                // Materialize it as an owned String first, exactly
+                // like the let site does (gen_owned_string_literal),
+                // or the 24-byte handle copy below over-reads 8
+                // stack bytes into the len slot (deref_lit: len
+                // printed a stack address, then abort).
+                let is_string_pointee =
+                    matches!(&pointee_ty, Type::UserDefined(u) if u.name == "String");
+                let (val_reg, is_literal_string) = if is_string_pointee {
+                    match self.gen_let_string_literal_value(&assign.value, &pointee_ty)? {
+                        Some(reg) => (reg, true),
+                        None => (
+                            self.gen_expr_in_context(&assign.value, Some(&pointee_ty))?,
+                            false,
+                        ),
+                    }
+                } else {
+                    (
+                        self.gen_expr_in_context(&assign.value, Some(&pointee_ty))?,
+                        false,
+                    )
+                };
                 // DEF-SLA-STRUCT-DEREF-ASSIGN (CLAIMS (lxxxvii)):
                 // a whole-struct / whole-array value is held by
                 // address, so `store ... as ptr` stored the source
@@ -1544,12 +1566,13 @@ impl<'c> Codegen<'c> {
                 // address low word, slot.b stayed 0). Copy the
                 // value's bytes instead, with the real aggregate
                 // size (struct_size / array_size — abi_type_size
-                // is 8 for every aggregate). Scalars, String /
-                // Vec handles and enums keep the store below: a
-                // handle word IS the value there. Zig emits the
-                // same store-pointer shape (x1/x2/x3 zig .sa) —
-                // its fix is CB's segment, registered, not
-                // touched here.
+                // is 8 for every aggregate). Scalars and enums keep
+                // the store below: a single word IS the value there.
+                // String/Vec handles do NOT: they are three words
+                // (ptr, cap, len) and take the CLXVI fat-handle arm
+                // below (old-handle drop + sa_mem_copy 24). The old
+                // claim that "a handle word IS the value" was
+                // disproved by Zig 43e0f194 and is corrected here.
                 let agg_size: Option<usize> = match &pointee_ty {
                     Type::UserDefined(u) => {
                         crate::place::struct_decl_lookup(self.check, &u.name)
@@ -1558,6 +1581,42 @@ impl<'c> Codegen<'c> {
                     Type::Array(arr) => Some(crate::layout::array_size(arr)),
                     _ => None,
                 };
+                // CLXVI (muse 46688): a String/Vec handle is three
+                // words (ptr, cap, len), not one store word. Drop
+                // the old handle in place first (element deep-drop
+                // for a Vec of owning elements, then free just the
+                // old buffer — never the handle cell itself), then
+                // copy the whole 24-byte handle with sa_mem_copy.
+                // Mirrors Zig 43e0f194 emitOverwrittenFatHandleDropText
+                // + the mem_copy 24 branch. Divergence note: Zig
+                // gates the drop on the checker's assignDropMode
+                // annotation; the Rust checker exposes no such
+                // surface, so the drop runs whenever the pointee is
+                // a String/Vec handle (the cell always holds a live
+                // handle in every covered shape).
+                if is_string_pointee
+                    || crate::place::vec_like_element_type(&pointee_ty).is_some()
+                {
+                    self.emit_overwritten_fat_handle_drop_text(&ptr_reg, &pointee_ty)?;
+                    self.ins(&format!(
+                        "call @sa_mem_copy(&{ptr_reg}, &{val_reg}, 24)"
+                    ));
+                    // CLXVI literal: finish_stored_value_after_slot_store
+                    // below is a no-op for string literals
+                    // (call_arg_needs_release is false), so forget the
+                    // owned-string temp here: its buffer now belongs
+                    // to the target handle, and the exit cleanup must
+                    // not free it again.
+                    if is_literal_string {
+                        self.emit_forget_moved_value(&val_reg)?;
+                    }
+                    self.finish_stored_value_after_slot_store(&val_reg, &assign.value)?;
+                    self.mark_assignment_moved_source(&assign.target, &assign.value);
+                    if self.expr_result_reg_needs_release(&d.expr) {
+                        self.emit_release(&ptr_reg)?;
+                    }
+                    return Ok(());
+                }
                 if let Some(size) = agg_size {
                     self.ins(&format!(
                         "call @sa_mem_copy(&{ptr_reg}, &{val_reg}, {size})"

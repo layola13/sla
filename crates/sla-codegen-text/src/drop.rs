@@ -374,6 +374,59 @@ impl<'c> Codegen<'c> {
         Ok(())
     }
 
+    /// CLXVI (muse 46688): drop the value stored at a deref
+    /// target's address when the value is a String/Vec fat handle,
+    /// without touching the handle cell itself. Mirror of Zig
+    /// 43e0f194 `emitOverwrittenFatHandleDropText` (codegen.zig):
+    /// deep-drop the elements first (Vec of owning elements,
+    /// through the handle address — `emit_container_element_drops`
+    /// loads buf/len off the cell address exactly as Zig's
+    /// `emitVecElementDropsText` does), then free just the old
+    /// buffer with `@sa_mem_free` (Zig `emitArrayBufferDropText`:
+    /// `free = add buf, 0; call @sa_mem_free(^free); !buf`).
+    /// GrowVec takes its own `GrowVec_ptr`/`GrowVec_len` field
+    /// defs (drop.rs already uses them for DeepGrowVec); Zig's
+    /// hardcoded `Vec_ptr` load is not copied for GrowVec.
+    pub(crate) fn emit_overwritten_fat_handle_drop_text(
+        &mut self,
+        addr_reg: &str,
+        value_ty: &Type,
+    ) -> Result<()> {
+        let plan = self.plan_value_drop(value_ty);
+        match &plan {
+            DropPlan::DeepVec(elem_plan) => {
+                self.emit_container_element_drops(
+                    addr_reg,
+                    value_ty,
+                    elem_plan,
+                    "Vec_ptr",
+                    "Vec_len",
+                )?;
+            }
+            DropPlan::DeepGrowVec(elem_plan) => {
+                self.emit_container_element_drops(
+                    addr_reg,
+                    value_ty,
+                    elem_plan,
+                    "GrowVec_ptr",
+                    "GrowVec_len",
+                )?;
+            }
+            _ => {}
+        }
+        let ptr_def = match value_ty {
+            Type::UserDefined(u) if u.name == "GrowVec" => "GrowVec_ptr",
+            _ => "Vec_ptr",
+        };
+        let buf_reg = self.new_tmp();
+        self.ins(&format!("{buf_reg} = load {addr_reg}+{ptr_def} as ptr"));
+        let free_reg = self.new_tmp();
+        self.ins(&format!("{free_reg} = add {buf_reg}, 0"));
+        self.ins(&format!("call @sa_mem_free(^{free_reg})"));
+        self.emit_release(&buf_reg)?;
+        Ok(())
+    }
+
     /// codegen.zig `emitSmartPointerDropText` (TEXT form: the
     /// `EXPAND ARC_DROP`/`RC_DROP` conditional macro performs the
     /// decrement and branches to the clean label when this release
