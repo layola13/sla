@@ -5,10 +5,8 @@
 //! `docs/divergences/lexer-ast.md` for the full register):
 //!  * Line comments restart scanning with a loop; Zig recurses via
 //!    `return self.next()`. Token output is identical.
-//!  * Where Zig can run `index` one byte past the end of the buffer (a `\`
-//!    as the very last byte of an unterminated string or template chunk),
-//!    producing `loc.end > buffer.len`, this port clamps `index` to the
-//!    buffer length. The emitted tag (`Invalid`) is unchanged.
+//!  * Unfinished literals keep bounded source ranges; an unclosed template
+//!    reports a single invalid token and then a stable EOF on both frontends.
 
 use crate::keyword::check_keyword;
 use crate::token::{Loc, Tag, Token};
@@ -66,6 +64,16 @@ impl<'a> Lexer<'a> {
         self.buffer.get(self.index + offset).copied()
     }
 
+    /// Emit one recoverable diagnostic for unfinished editor input, then
+    /// switch to stable EOF. Keep the unmatched tail's source location.
+    fn end_unfinished_template(&mut self, start: usize) -> Token {
+        self.index = self.buffer.len();
+        self.in_template = false;
+        self.interp_depth = 0;
+        self.tmpl_sp = 0;
+        self.invalid_at(start)
+    }
+
     /// Scans one template-literal piece. Called with `in_template` set;
     /// whitespace is significant here. Returns `TemplateString` chunks,
     /// `TemplateInterp` (`${`), or `TemplateEnd` (closing backtick).
@@ -95,9 +103,7 @@ impl<'a> Lexer<'a> {
         while self.index < self.buffer.len() {
             let c = self.buffer[self.index];
             if c == b'\\' {
-                // Zig steps 2 here and can land one past the buffer end;
-                // clamped (see crate docs / divergence register D-L2).
-                self.index = (self.index + 2).min(self.buffer.len());
+                self.index += (self.buffer.len() - self.index).min(2);
                 continue;
             }
             if c == b'`' {
@@ -109,7 +115,7 @@ impl<'a> Lexer<'a> {
             self.index += 1;
         }
         if self.index >= self.buffer.len() {
-            return self.invalid_at(start);
+            return self.end_unfinished_template(start);
         }
         self.token(Tag::TemplateString, start)
     }
@@ -125,6 +131,9 @@ impl<'a> Lexer<'a> {
             self.skip_whitespace();
 
             if self.index >= self.buffer.len() {
+                if self.tmpl_sp != 0 {
+                    return self.end_unfinished_template(self.index);
+                }
                 return Token {
                     tag: Tag::Eof,
                     loc: Loc {
@@ -575,6 +584,64 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod editor_eof {
+    use super::*;
+    #[test]
+    fn complete_template_and_stable_normal_eof() {
+        let src = b"`hello ${name}!`";
+        let mut l = Lexer::new(src);
+        for tag in [
+            Tag::TemplateStart,
+            Tag::TemplateString,
+            Tag::TemplateInterp,
+            Tag::Identifier,
+            Tag::RBrace,
+            Tag::TemplateString,
+            Tag::TemplateEnd,
+            Tag::Eof,
+            Tag::Eof,
+        ] {
+            let t = l.next();
+            assert_eq!(t.tag, tag);
+            assert!(t.loc.start <= t.loc.end && t.loc.end <= src.len());
+        }
+        assert_eq!(Lexer::new(b"").next().tag, Tag::Eof);
+    }
+    #[test]
+    fn one_bounded_diagnostic_then_eof_for_ordinary_drafts() {
+        let drafts: &[&[u8]] = &[
+            b"let message = `Hello, editor",
+            b"let message = `Hello ${name",
+            b"let message = `Hello ${`inner",
+            b"let message = `Hello\\",
+            b"let message = \"Hello\\",
+        ];
+        for &src in drafts {
+            let mut l = Lexer::new(src);
+            let mut last = 0;
+            let mut diag = 0;
+            let mut ended = false;
+            for _ in 0..src.len() + 3 {
+                let t = l.next();
+                assert!(last <= t.loc.start && t.loc.start <= t.loc.end && t.loc.end <= src.len());
+                last = t.loc.end;
+                if t.tag == Tag::Invalid {
+                    diag += 1;
+                }
+                if t.tag == Tag::Eof {
+                    assert_eq!(t.loc.end, src.len());
+                    assert_eq!(l.next().tag, Tag::Eof);
+                    ended = true;
+                    break;
+                }
+            }
+            assert!(ended);
+            assert_eq!(diag, 1);
         }
     }
 }
