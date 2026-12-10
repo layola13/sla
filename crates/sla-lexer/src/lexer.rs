@@ -11,6 +11,8 @@
 use crate::keyword::check_keyword;
 use crate::token::{Loc, Tag, Token};
 
+const MAX_TEMPLATE_DEPTH: usize = 8;
+
 pub struct Lexer<'a> {
     buffer: &'a [u8],
     index: usize,
@@ -20,7 +22,7 @@ pub struct Lexer<'a> {
     /// `{`/`}` adjust it only when > 0, so plain blocks are untouched.
     interp_depth: u16,
     /// Saved interp depths for nested templates (cap 8, else invalid).
-    tmpl_stack: [u16; 8],
+    tmpl_stack: [u16; MAX_TEMPLATE_DEPTH],
     tmpl_sp: u8,
 }
 
@@ -31,7 +33,7 @@ impl<'a> Lexer<'a> {
             index: 0,
             in_template: false,
             interp_depth: 0,
-            tmpl_stack: [0; 8],
+            tmpl_stack: [0; MAX_TEMPLATE_DEPTH],
             tmpl_sp: 0,
         }
     }
@@ -588,9 +590,37 @@ mod tests {
     }
 }
 
+/// Locate the innermost unfinished template on the diagnostic path. Ignore
+/// backticks in quoted strings and comments by using real lexer tokens.
+pub fn unfinished_template_opener(source: &[u8]) -> Option<usize> {
+    let mut scanner = Lexer::new(source);
+    let mut opens = [0; MAX_TEMPLATE_DEPTH];
+    let mut depth = 0;
+    loop {
+        let tok = scanner.next();
+        match tok.tag {
+            Tag::TemplateStart => {
+                opens[depth] = tok.loc.start;
+                depth += 1;
+            }
+            Tag::TemplateEnd => depth -= 1,
+            Tag::Eof => return depth.checked_sub(1).map(|i| opens[i]),
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod editor_eof {
     use super::*;
+    #[test]
+    fn editor_diagnostic_points_at_the_actual_innermost_template_opener() {
+        assert_eq!(unfinished_template_opener(b"let x = \"tick: `\"; // `"), None);
+        assert_eq!(unfinished_template_opener(b"`done ${name}`"), None);
+        assert_eq!(unfinished_template_opener(b"`outer ${`closed`}"), Some(0));
+        assert_eq!(unfinished_template_opener(b"`outer ${`unfinished"), Some(9));
+    }
+
     #[test]
     fn complete_template_and_stable_normal_eof() {
         let src = b"`hello ${name}!`";

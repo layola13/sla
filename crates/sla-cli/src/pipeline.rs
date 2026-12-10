@@ -193,6 +193,10 @@ fn print_parse_diagnostic(
         }
         ln += 1;
     }
+    if let Some(offset) = sla_lexer::lexer::unfinished_template_opener(source.as_bytes()) {
+        let (line, col) = line_col_of(source, offset);
+        let _ = writeln!(stderr, "  | Note: unterminated template literal opened at line {line}, column {col}; finish the template with a closing backtick.");
+    }
 }
 
 fn line_col_of(source: &str, offset: usize) -> (usize, usize) {
